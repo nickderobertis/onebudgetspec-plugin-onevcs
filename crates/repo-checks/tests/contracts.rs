@@ -382,6 +382,61 @@ fn install_job_provisions_the_graph_before_installing_the_package() {
     }));
 }
 
+/// Structural because running the action needs a runner's artifact service and the account's
+/// token, a network download no local gate should pay for. The onevcs action's own tests prove
+/// what it records; what can regress here is which jobs run it, and at which step.
+#[test]
+fn jobs_calling_github_with_the_account_token_record_their_usage_first() {
+    let manifest: serde_json::Value = serde_json::from_str(&read("gh-secrets.json")).unwrap();
+    let account_tokens: Vec<_> = manifest["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|secret| secret["item"] == "GH_TOKEN")
+        .map(|secret| format!("secrets.{}", secret["name"].as_str().unwrap()))
+        .collect();
+    let is_usage_action = |step: &Value| {
+        step["uses"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("nickderobertis/onevcs/actions/github-usage@")
+    };
+    let mut recorded = Vec::new();
+    for entry in fs::read_dir(root().join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        let workflow: Value = serde_norway::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (job, definition) in workflow["jobs"].as_mapping().unwrap() {
+            let steps = definition["steps"].as_sequence().unwrap();
+            let text = serde_norway::to_string(definition).unwrap();
+            let holds_account_token = account_tokens.iter().any(|token| text.contains(token));
+            let calls_github = steps.iter().filter_map(|s| s["run"].as_str()).any(|run| {
+                run.split(|c: char| c.is_whitespace() || "();|&\"".contains(c))
+                    .any(|word| ["gh", "onevcs", "onetaskgraph"].contains(&word))
+            });
+            let at: Vec<_> = (0..steps.len())
+                .filter(|&index| is_usage_action(&steps[index]))
+                .collect();
+            let name = format!(
+                "{}/{}",
+                path.file_name().unwrap().to_str().unwrap(),
+                job.as_str().unwrap()
+            );
+            let expected: &[usize] = if holds_account_token && calls_github {
+                recorded.push(name.clone());
+                &[0]
+            } else {
+                &[]
+            };
+            assert_eq!(at, expected, "{name}: positions of the usage action");
+        }
+    }
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        ["release-plz.yml/release", "release-plz.yml/release-pr"]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn actual_release_authorization_handles_ordinary_release_and_missing_credentials() {
