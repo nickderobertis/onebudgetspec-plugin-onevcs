@@ -19,6 +19,9 @@ jobs:
       group: release-plz-release
       cancel-in-progress: false
     steps:
+      # Recording is proved by onevcs's actions/github-usage/test/action.test.mjs at this release, and
+      # adoption here by the one run of its entry points quoted in the dispatch report. An integration
+      # test would spend the account's token on a real runner: recurring GitHub usage, which is ruled out.
       - uses: nickderobertis/onevcs/actions/github-usage@v0.76.1
       - name: Require the release secret
         env:
@@ -64,6 +67,9 @@ jobs:
       group: release-plz-pr
       cancel-in-progress: true
     steps:
+      # Recording is proved by onevcs's actions/github-usage/test/action.test.mjs at this release, and
+      # adoption here by the one run of its entry points quoted in the dispatch report. An integration
+      # test would spend the account's token on a real runner: recurring GitHub usage, which is ruled out.
       - uses: nickderobertis/onevcs/actions/github-usage@v0.76.1
       - uses: actions/checkout@v5
         with:
