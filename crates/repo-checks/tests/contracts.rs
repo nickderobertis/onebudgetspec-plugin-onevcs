@@ -446,7 +446,7 @@ fn actual_release_authorization_handles_ordinary_release_and_missing_credentials
             expected
         );
     }
-    let guard = steps[0]["run"].as_str().unwrap();
+    let guard = steps.iter().find_map(|s| s["run"].as_str()).unwrap();
     for present in [false, true] {
         let output = Command::new("bash")
             .args(["-euo", "pipefail", "-c", guard])
