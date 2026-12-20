@@ -19,6 +19,7 @@ jobs:
       group: release-plz-release
       cancel-in-progress: false
     steps:
+      - uses: nickderobertis/onevcs/actions/github-usage@v0.76.1
       - name: Require the release secret
         env:
           RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
@@ -63,6 +64,7 @@ jobs:
       group: release-plz-pr
       cancel-in-progress: true
     steps:
+      - uses: nickderobertis/onevcs/actions/github-usage@v0.76.1
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
