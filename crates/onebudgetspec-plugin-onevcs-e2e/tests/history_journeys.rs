@@ -3,10 +3,13 @@
 mod support;
 
 use onebudgetspec_core::comparison::{BudgetRun, ComparisonInput, RollingHistory};
-use serde_json::json;
+use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
+use onebudgetspec_core::measured::MeasuredRun;
+use serde_json::{Value, json};
 use support::{
-    ARTIFACT, COMPACT_LISTING, HistoryAnswer, Host, ROLLING_FILE, Repository, archive,
-    assert_conforms, budget_run, carried_forward, rolling, rolling_archive,
+    ARTIFACT, COMPACT_LISTING, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, ROLLING_FILE,
+    Repository, Saved, archive, assert_conforms, budget_run, carried_forward, rolling,
+    rolling_archive, run_time,
 };
 
 /// A base-branch job as the action runs it: read, carry forward, then upload unless the
@@ -1067,5 +1070,220 @@ fn a_later_page_failure_undercounts_only_by_the_documented_pages() {
     assert_eq!(
         answer.report["cost"]["requests"].as_array().unwrap().len() as u64,
         COMPACT_LISTING + 2
+    );
+}
+
+/// The compact files a base job saves for `heads`, one per commit: the file before, and its
+/// commit's run (run id = position + 1), as the bytes it uploads.
+fn compact_files(heads: &[String]) -> Vec<Vec<u8>> {
+    let commits: Vec<Commit> = heads
+        .iter()
+        .enumerate()
+        .map(|(index, head)| {
+            let at = run_time((index as u64 + 1) * 10 - 5);
+            let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
+            Commit::new(
+                head.clone(),
+                format!("change {index}"),
+                "Fixture",
+                at.into(),
+            )
+        })
+        .collect();
+    let mut files = Vec::new();
+    let mut previous: Option<HistoryPack> = None;
+    for (index, head) in heads.iter().enumerate() {
+        let run = index as u64 + 1;
+        let measured = MeasuredRun::new(budget_run(head, run, 1, 3, |row| {
+            10.0 + run as f64 + row as f64 / 100.0
+        }));
+        let pack = pack_append(previous.as_ref(), &[measured], &commits[..=index])
+            .unwrap()
+            .history;
+        files.push(serde_json::to_vec(&pack).unwrap());
+        previous = Some(pack);
+    }
+    files
+}
+
+/// Save `file` as the compact artifact of `heads[index]`'s run.
+fn save_compact(host: &Host, name: &str, heads: &[String], index: usize, id: u64, file: &[u8]) {
+    host.save_named(
+        &Saved {
+            id,
+            name,
+            run: index as u64 + 1,
+            branch: "main",
+            head: &heads[index],
+            created_at: run_time((index as u64 + 1) * 10 + 3),
+            fork: false,
+            expired: false,
+        },
+        &archive(&[(PACK_FILE, file)]),
+    );
+}
+
+#[test]
+fn the_newest_compact_file_is_printed_whole_from_one_listing_and_one_download() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..25).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    for (index, file) in files.iter().enumerate().skip(22) {
+        save_compact(
+            &host,
+            HISTORY_ARTIFACT,
+            &heads,
+            index,
+            3000 + index as u64,
+            file,
+        );
+    }
+    let base = repository.commit();
+
+    let answer = answer_after(&host, &repository, &base);
+    assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+    assert_eq!(answer.report["status"], "available");
+    let selected = &answer.report["selected"];
+    assert_eq!(selected["file"], PACK_FILE);
+    assert_eq!(selected["entries"], 25);
+    assert_eq!(selected["head_sha"], heads[24].as_str());
+    assert_eq!(selected["artifact_id"], "3024");
+    assert_eq!(
+        host.paths(),
+        [
+            "/repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
+            "/repos/owner/repo/actions/artifacts/3024/zip",
+        ],
+        "only that artifact listing and that one file"
+    );
+
+    // The file as it was saved: every commit and all it carries.
+    let printed = answer.history.clone().unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_slice::<Value>(&files[24]).unwrap()
+    );
+    assert_conforms("history-pack", &printed);
+    let pack: HistoryPack = serde_json::from_value(printed).unwrap();
+    assert_eq!(pack.commits().len(), 25);
+    assert_eq!(pack.runs().len(), 25);
+    assert_eq!(
+        pack.commits()
+            .iter()
+            .map(|c| c.sha.clone())
+            .collect::<Vec<_>>(),
+        heads
+    );
+
+    // `--history-artifact-name` reads the artifact it names, and nothing else.
+    save_compact(&host, "custom-history", &heads, 23, 4023, &files[23]);
+    host.clear_requests();
+    let output = host.root.path().join("custom.json");
+    let run = host
+        .command(support::plugin())
+        .current_dir(repository.path())
+        .args(["history", "--repo", "owner/repo", "--base-ref", "main"])
+        .args([
+            "--base-sha",
+            &base,
+            "--workflow",
+            "42",
+            "--artifact-name",
+            ARTIFACT,
+        ])
+        .args(["--history-artifact-name", "custom-history", "--output"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["selected"]["artifact_id"], "4023");
+    assert_eq!(report["selected"]["entries"], 24);
+    assert_eq!(std::fs::read(&output).unwrap(), files[23]);
+    assert_eq!(
+        host.paths(),
+        [
+            "/repos/owner/repo/actions/artifacts?name=custom-history&per_page=100",
+            "/repos/owner/repo/actions/artifacts/4023/zip",
+        ]
+    );
+}
+
+#[test]
+fn a_compact_file_out_of_order_not_its_runs_own_or_off_the_base_is_refused_and_never_used() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..6).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    let base = repository.commit();
+
+    // Its commits out of the branch's order: two neighbours swapped in the file.
+    let mut swapped: Value = serde_json::from_slice(&files[5]).unwrap();
+    swapped["commits"].as_array_mut().unwrap().swap(1, 2);
+    let swapped = serde_json::to_vec(&swapped).unwrap();
+    // A divergent commit's file: its commit is not in the base's history.
+    let divergent = repository.divergent_commit(&heads[2]);
+    let mut off_base = heads[..3].to_vec();
+    off_base.push(divergent);
+    let off_base_files = compact_files(&off_base);
+
+    // Each case: its name, the commits its artifact is of, which one, the file, why it is
+    // refused, and whether it is downloaded before it is.
+    type Case<'a> = (&'a str, &'a [String], usize, &'a [u8], &'a str, bool);
+    let cases: [Case<'_>; 3] = [
+        (
+            "out of order",
+            &heads,
+            5,
+            &swapped,
+            "is not an ancestor of the next, so it is not in this branch's order",
+            true,
+        ),
+        (
+            "not its run's own",
+            &heads,
+            5,
+            &files[4],
+            &format!(
+                "it ends at run 5 of {}, not this artifact's run 6",
+                heads[4]
+            ),
+            true,
+        ),
+        (
+            "off the base",
+            &off_base,
+            3,
+            &off_base_files[3],
+            "its commit is not in the history of base head",
+            false,
+        ),
+    ];
+    for (name, line, index, file, why, downloaded) in cases {
+        host.update(|state| state["named"] = json!({}));
+        save_compact(&host, HISTORY_ARTIFACT, line, index, 5000, file);
+        let answer = answer_after(&host, &repository, &base);
+        assert_eq!(answer.code, Some(1), "{name}: {}", answer.report);
+        assert!(answer.history.is_none(), "{name}: never used");
+        let reason = answer.reason_for("skipped", &line[index]);
+        assert!(reason.contains(PACK_FILE), "{name}: {reason}");
+        assert!(reason.contains(why), "{name}: {reason}");
+        let fetched = host.paths().iter().any(|path| path.ends_with("/zip"));
+        assert_eq!(fetched, downloaded, "{name}: {:?}", host.paths());
+    }
+
+    // With a rolling file beside it, the refused compact file is disclosed and the rolling
+    // one is what is read.
+    let jobs = BaseJobs::new(&host, &repository, 3);
+    jobs.finish(&heads[5], None, true);
+    let answer = answer_after(&host, &repository, &base);
+    assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+    assert_eq!(answer.report["selected"]["file"], ROLLING_FILE);
+    assert_eq!(answer.heads(), [heads[5].clone()]);
+    assert!(
+        answer
+            .reason_for("skipped", &off_base[3])
+            .contains("its commit is not in the history of base head")
     );
 }

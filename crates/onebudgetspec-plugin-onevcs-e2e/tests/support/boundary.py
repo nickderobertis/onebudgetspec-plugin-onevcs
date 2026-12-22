@@ -80,7 +80,8 @@ def serve(root):
             return self.read_actions(state)
 
         def fail(self, status, message):
-            self.reply(status, json.dumps({'message': message}).encode())
+            self.reply(status, json.dumps({'message': message}).encode(),
+                       [('Content-Type', 'application/json; charset=utf-8')])
 
         def graphql(self, state, payload):
             if 'read_status' in state:

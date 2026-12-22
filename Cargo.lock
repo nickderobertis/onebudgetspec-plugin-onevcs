@@ -1241,6 +1241,7 @@ name = "onebudgetspec-plugin-onevcs-e2e"
 version = "0.2.0"
 dependencies = [
  "assert_cmd",
+ "chrono",
  "jsonschema",
  "onebudgetspec-core",
  "serde_json",

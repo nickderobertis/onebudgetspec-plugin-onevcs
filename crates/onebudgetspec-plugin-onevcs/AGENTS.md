@@ -1,6 +1,8 @@
 Budget semantics and wire types belong to onebudgetspec-core: import them, never restate
-them. GitHub is reached only through onevcs's public API and ancestry only through local git;
-add no HTTP client. The `history` verb's flags are what the action invokes.
+them. Version control and its host are reached only through onevcs's public API: start no
+`git` or `gh` and name no host API address (repo-checks scans `src/`); add no HTTP client.
+The `history` verb's flags are what the action invokes; `onebudgetspec-provider` speaks
+core's provider protocol, whose shapes core declares.
 
 `tests/fixtures/github-wire.json` is the one record of GitHub's answers, and both HTTP doubles
 read it. Never hand-edit it: `just record-github-wire` rewrites it.

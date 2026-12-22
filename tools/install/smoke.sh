@@ -13,4 +13,6 @@ install_root="$(mktemp -d)"
 trap 'rm -rf "$install_root"' EXIT
 cargo install --locked --root "$install_root" --path "target/package/$crate-$version"
 export PLUGIN_BIN="$install_root/bin/$crate"
-cargo test --locked -p "$crate-e2e" --test cli --test report_journeys --test history_journeys
+export PROVIDER_BIN="$install_root/bin/onebudgetspec-provider"
+cargo test --locked -p "$crate-e2e" --test cli --test report_journeys --test history_journeys \
+  --test provider_journeys

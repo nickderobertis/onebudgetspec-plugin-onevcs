@@ -1,0 +1,726 @@
+//! The built `onebudgetspec-provider`, driven by the released onebudgetspec command line,
+//! which finds it on `PATH` by its name, through the real `gh` against the GitHub stand-in
+//! (tests/support/boundary.py) on loopback. Only GitHub's end is stood in for; every request
+//! the stand-in receives is what these journeys hold the provider to, with the status it
+//! answered, so a 304 GitHub does not charge for reads as one.
+#![cfg(unix)]
+mod support;
+
+use chrono::{DateTime, Utc};
+use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
+use onebudgetspec_core::measured::MeasuredRun;
+use serde_json::{Value, json};
+use support::{
+    HISTORY_ARTIFACT, Host, PACK_FILE, ROLLING_FILE, Saved, archive, assert_conforms, budget_run,
+    core_cli, recorded, rolling, run_time,
+};
+
+const RESULTS_ARTIFACT: &str = "budget-results";
+const RUN_FILE: &str = "budget-run.json";
+/// Every journey's window: the fixture runs measured in November 2026.
+const WINDOW: [&str; 4] = ["--since", "2026-10-01", "--until", "2026-12-01"];
+/// The recorded `budget-results` artifact of the public `nickderobertis/onepipeline-ui`,
+/// saved before this change: its rolling file holds 20 real base commits.
+const RECORDED: &str = "nickderobertis/onepipeline-ui";
+const RECORDED_ID: u64 = 17_379_211_166;
+
+/// A base branch of a stand-in repository: its commits oldest first, and the run each one
+/// measured, budget-000 stepping from 10 to 20 at `step`, budget-001 steady at 50.
+struct Base {
+    slug: &'static str,
+    seed: u64,
+    commits: Vec<Commit>,
+    step: usize,
+}
+
+impl Base {
+    fn new(slug: &'static str, seed: u64, count: usize, step: usize) -> Self {
+        let mut base = Self {
+            slug,
+            seed,
+            commits: Vec::new(),
+            step,
+        };
+        base.commits = (0..count)
+            .map(|index| {
+                let mut commit = Commit::new(
+                    format!("{seed:02x}{index:038x}"),
+                    format!("change {index}"),
+                    "Fixture Author",
+                    time(&run_time(base.run_id(index) * 10 - 5)),
+                );
+                commit.url = Some(format!(
+                    "https://github.com/{slug}/commit/{seed:02x}{index:038x}"
+                ));
+                commit
+            })
+            .collect();
+        base
+    }
+
+    fn sha(&self, index: usize) -> &str {
+        &self.commits[index].sha
+    }
+
+    fn run_id(&self, index: usize) -> u64 {
+        self.seed * 1000 + index as u64 + 1
+    }
+
+    fn run(&self, index: usize) -> MeasuredRun {
+        let noise = [0.0, 0.3, -0.2, 0.1, -0.1][index % 5];
+        let level = if index < self.step { 10.0 } else { 20.0 };
+        let mut run = budget_run(self.sha(index), self.run_id(index), 1, 2, |row| {
+            (if row == 0 { level } else { 50.0 }) + noise
+        });
+        run.repository = self.slug.into();
+        MeasuredRun::new(run)
+    }
+
+    /// Each compact file the base job saves, one per commit: the one before, and its run.
+    fn packs(&self) -> Vec<HistoryPack> {
+        let mut packs: Vec<HistoryPack> = Vec::new();
+        for index in 0..self.commits.len() {
+            let packed =
+                pack_append(packs.last(), &[self.run(index)], &self.commits[..=index]).unwrap();
+            packs.push(packed.history);
+        }
+        packs
+    }
+
+    /// The branch as GitHub lists its commits, newest first.
+    fn listed(&self) -> Value {
+        let commits: Vec<Value> = self
+            .commits
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, commit)| {
+                let parents: Vec<Value> = index
+                    .checked_sub(1)
+                    .map(|parent| json!({"sha": self.sha(parent)}))
+                    .into_iter()
+                    .collect();
+                json!({
+                    "sha": commit.sha, "parents": parents, "html_url": commit.url,
+                    "commit": {
+                        "message": format!("{}\n\nbody", commit.summary),
+                        "author": {"name": commit.author, "email": "author@example.invalid"},
+                        "committer": {"date": commit.committed_at.to_rfc3339()},
+                    },
+                })
+            })
+            .collect();
+        json!(commits)
+    }
+
+    fn saved<'a>(&'a self, index: usize, id: u64, name: &'a str) -> Saved<'a> {
+        Saved {
+            id,
+            name,
+            run: self.run_id(index),
+            branch: "main",
+            head: self.sha(index),
+            created_at: run_time(self.run_id(index) * 10 + 3),
+            fork: false,
+            expired: false,
+        }
+    }
+
+    /// The compact file of commit `index`, saved as the base job saves it.
+    fn save_pack(&self, host: &Host, index: usize, pack: &HistoryPack) -> u64 {
+        let id = pack_id(self.run_id(index));
+        host.save(
+            self.slug,
+            &self.saved(index, id, HISTORY_ARTIFACT),
+            &archive(&[(PACK_FILE, &serde_json::to_vec(pack).unwrap())]),
+        );
+        id
+    }
+}
+
+fn pack_id(run: u64) -> u64 {
+    500_000 + run
+}
+
+fn time(text: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(text)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// One answer of the released command line, and the requests the stand-in received while
+/// it ran, each as `STATUS PATH`.
+struct Asked {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    requests: Vec<String>,
+}
+
+impl Asked {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}{}", self.stdout, self.stderr))
+    }
+}
+
+fn ask(host: &Host, args: &[&str]) -> Asked {
+    host.clear_requests();
+    let output = host.through_gh(core_cli()).args(args).output().unwrap();
+    Asked {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        requests: host
+            .requests()
+            .iter()
+            .map(|r| format!("{} {}", r["status"], r["path"].as_str().unwrap()))
+            .collect(),
+    }
+}
+
+/// `history list` of `units` over the journeys' window, as JSON.
+fn list(host: &Host, units: &[&str]) -> Asked {
+    let mut args = vec!["history", "list", "--json", "--limit", "200"];
+    for unit in units {
+        args.extend(["--unit", unit]);
+    }
+    args.extend(WINDOW);
+    let asked = ask(host, &args);
+    assert_eq!(asked.code, Some(0), "{}", asked.stderr);
+    asked
+}
+
+fn unit<'a>(answer: &'a Value, slug: &str) -> &'a Value {
+    answer["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|unit| unit["unit"] == slug)
+        .unwrap_or_else(|| panic!("{slug} not listed: {}", answer["units"]))
+}
+
+fn row<'a>(answer: &'a Value, slug: &str, id: &str) -> &'a Value {
+    answer["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == slug && row["id"] == id)
+        .unwrap_or_else(|| panic!("{slug} {id} not listed"))
+}
+
+/// The requests one repository's reads sent, in order.
+fn of(asked: &Asked, slug: &str) -> Vec<String> {
+    let path = format!(" /repos/{slug}/");
+    asked
+        .requests
+        .iter()
+        .filter(|request| request.contains(&path))
+        .cloned()
+        .collect()
+}
+
+fn listing(slug: &str, artifact: &str) -> String {
+    format!("/repos/{slug}/actions/artifacts?name={artifact}&per_page=100")
+}
+
+fn download(slug: &str, id: u64) -> String {
+    format!("302 /repos/{slug}/actions/artifacts/{id}/zip")
+}
+
+fn commits(slug: &str) -> String {
+    format!("200 /repos/{slug}/commits?sha=main&per_page=100")
+}
+
+/// The recorded artifact, as its repository lists it, and the base commits its rolling file
+/// names, which the stand-in lists as the branch's.
+fn save_recorded(host: &Host) {
+    let entry: Value = serde_json::from_slice(
+        &std::fs::read(recorded("onepipeline-ui-budget-results.json")).unwrap(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(recorded("onepipeline-ui-budget-results.zip")).unwrap();
+    let run = &entry["workflow_run"];
+    host.add_repository(RECORDED, run["repository_id"].as_u64().unwrap());
+    host.save(
+        RECORDED,
+        &Saved {
+            id: RECORDED_ID,
+            name: RESULTS_ARTIFACT,
+            run: run["id"].as_u64().unwrap(),
+            branch: "main",
+            head: run["head_sha"].as_str().unwrap(),
+            created_at: entry["created_at"].as_str().unwrap().into(),
+            fork: false,
+            expired: false,
+        },
+        &bytes,
+    );
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let rolling: Value = serde_json::from_reader(zip.by_name(ROLLING_FILE).unwrap()).unwrap();
+    let runs = rolling["runs"].as_array().unwrap();
+    let listed: Vec<Value> = runs
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, run)| {
+            let sha = run["head_sha"].as_str().unwrap();
+            let parents: Vec<Value> = index
+                .checked_sub(1)
+                .map(|parent| json!({"sha": runs[parent]["head_sha"]}))
+                .into_iter()
+                .collect();
+            json!({
+                "sha": sha, "parents": parents,
+                "html_url": format!("https://github.com/{RECORDED}/commit/{sha}"),
+                "commit": {
+                    "message": format!("commit {sha}"),
+                    "author": {"name": "Recorded Author", "email": "author@example.invalid"},
+                    "committer": {"date": run["completed_at"]},
+                },
+            })
+        })
+        .collect();
+    host.set_commits(RECORDED, "main", json!(listed));
+}
+
+/// A results artifact holding only its run's own file, as a run that saved no 20-commit
+/// file leaves.
+fn save_run_only(host: &Host, base: &Base, index: usize) {
+    let run = serde_json::to_vec(&base.run(index)).unwrap();
+    host.save(
+        base.slug,
+        &base.saved(index, 700_000 + base.run_id(index), RESULTS_ARTIFACT),
+        &archive(&[(RUN_FILE, &run)]),
+    );
+}
+
+#[test]
+fn every_saved_form_ranks_in_one_list_and_a_filled_cache_asks_nothing() {
+    let host = Host::new(&"0".repeat(40));
+    let compact = Base::new("acme/compact", 1, 30, 24);
+    host.add_repository(compact.slug, 101);
+    let packs = compact.packs();
+    for (index, pack) in packs.iter().enumerate().take(30).skip(27) {
+        compact.save_pack(&host, index, pack);
+    }
+    let runs = Base::new("acme/runs", 2, 3, 99);
+    host.add_repository(runs.slug, 102);
+    host.set_commits(runs.slug, "main", runs.listed());
+    for index in 0..3 {
+        save_run_only(&host, &runs, index);
+    }
+    save_recorded(&host);
+
+    let asked = list(&host, &[compact.slug, runs.slug, RECORDED]);
+    let answer = asked.json();
+    assert_conforms("history-list", &answer);
+
+    // The compact file is one listing and one download, its older files never fetched; each
+    // repository that saves none asks for its empty listing, its results, its newest file
+    // and its commits. Repositories are read side by side, each in its own order.
+    assert_eq!(asked.requests.len(), 10, "{:?}", asked.requests);
+    assert_eq!(
+        of(&asked, compact.slug),
+        [
+            format!("200 {}", listing(compact.slug, HISTORY_ARTIFACT)),
+            download(compact.slug, pack_id(compact.run_id(29))),
+        ]
+    );
+    for (slug, newest) in [
+        (runs.slug, 700_000 + runs.run_id(2)),
+        (RECORDED, RECORDED_ID),
+    ] {
+        assert_eq!(
+            of(&asked, slug),
+            [
+                format!("200 {}", listing(slug, HISTORY_ARTIFACT)),
+                format!("200 {}", listing(slug, RESULTS_ARTIFACT)),
+                download(slug, newest),
+                commits(slug),
+            ]
+        );
+    }
+    let held = |slug| {
+        (
+            unit(&answer, slug)["runs"].clone(),
+            unit(&answer, slug)["limited"].clone(),
+        )
+    };
+    assert_eq!(held(compact.slug), (json!(30), json!(false)));
+    assert_eq!(held(runs.slug), (json!(1), json!(false)));
+    assert_eq!(held(RECORDED), (json!(20), json!(true)));
+
+    // Ranked by the change in standard deviations: the compact file's step leads.
+    let rows = answer["rows"].as_array().unwrap();
+    assert_eq!(
+        (rows[0]["unit"].clone(), rows[0]["id"].clone()),
+        (json!(compact.slug), json!("budget-000"))
+    );
+    assert_eq!(rows[0]["state"], "worse", "{}", rows[0]);
+    assert_eq!(row(&answer, compact.slug, "budget-001")["state"], "normal");
+    // The newest run's own file: its budget-000 measured 9.8.
+    assert_eq!(row(&answer, runs.slug, "budget-000")["current"], 9.8);
+    assert!(
+        rows.iter().filter(|row| row["unit"] == RECORDED).count() > 1,
+        "the recorded file's budgets are ranked beside the others"
+    );
+
+    // Everything is held now: the same question asks the stand-in nothing.
+    let again = list(&host, &[compact.slug, runs.slug, RECORDED]);
+    assert_eq!(again.requests, Vec::<String>::new());
+    assert_eq!(again.json()["rows"], answer["rows"]);
+}
+
+#[test]
+fn a_look_costs_only_what_is_new_and_overlapping_pushes_lose_no_commit() {
+    let host = Host::new(&"0".repeat(40));
+    let base = Base::new("acme/looks", 3, 36, 99);
+    host.add_repository(base.slug, 103);
+    let packs = base.packs();
+    for (index, pack) in packs.iter().enumerate().take(30).skip(25) {
+        base.save_pack(&host, index, pack);
+    }
+    let first = list(&host, &[base.slug]);
+    assert_eq!(
+        first.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            download(base.slug, pack_id(base.run_id(29))),
+        ]
+    );
+    assert_eq!(unit(&first.json(), base.slug)["runs"], 30);
+
+    // A pull request's own results change none of what follows.
+    let pull = Base::new("acme/looks", 4, 2, 99);
+    for index in 0..2 {
+        let mut saved = pull.saved(index, 800_000 + pull.run_id(index), RESULTS_ARTIFACT);
+        saved.branch = "feature";
+        host.save(base.slug, &saved, &archive(&[(RUN_FILE, b"{}")]));
+    }
+
+    // Nothing new on the base: one conditional listing, answered 304, charged nothing.
+    let look = ask(&host, &["history", "refresh", "--unit", base.slug]);
+    assert_eq!(look.code, Some(0), "{}", look.stderr);
+    assert_eq!(
+        look.requests,
+        [format!("304 {}", listing(base.slug, HISTORY_ARTIFACT))]
+    );
+    assert!(
+        look.stdout.contains("1 request(s), 0 charged"),
+        "{}",
+        look.stdout
+    );
+
+    // One new base commit: that listing and the new file, and nothing else.
+    base.save_pack(&host, 30, &packs[30]);
+    let look = ask(&host, &["history", "refresh", "--unit", base.slug]);
+    assert_eq!(look.code, Some(0), "{}", look.stderr);
+    assert_eq!(
+        look.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            download(base.slug, pack_id(base.run_id(30))),
+        ]
+    );
+    assert!(
+        look.stdout.contains("2 request(s), 2 charged"),
+        "{}",
+        look.stdout
+    );
+    assert_eq!(
+        unit(&list(&host, &[base.slug]).json(), base.slug)["runs"],
+        31
+    );
+
+    // Two pushes overlapped: commit 32's job read the file before commit 31's was saved, so
+    // the newest file lacks 31, whose own file finished last. One more download fills it.
+    let skipped = pack_append(Some(&packs[30]), &[base.run(32)], &base.commits[..=32])
+        .unwrap()
+        .history;
+    host.save(
+        base.slug,
+        &Saved {
+            created_at: run_time(base.run_id(32) * 10 + 3),
+            ..base.saved(32, pack_id(base.run_id(31)), HISTORY_ARTIFACT)
+        },
+        &archive(&[(PACK_FILE, &serde_json::to_vec(&skipped).unwrap())]),
+    );
+    host.save(
+        base.slug,
+        &Saved {
+            created_at: run_time(base.run_id(32) * 10 + 60),
+            ..base.saved(31, pack_id(base.run_id(32)), HISTORY_ARTIFACT)
+        },
+        &archive(&[(PACK_FILE, &serde_json::to_vec(&packs[31]).unwrap())]),
+    );
+    let look = ask(&host, &["history", "refresh", "--unit", base.slug]);
+    assert_eq!(look.code, Some(0), "{}", look.stderr);
+    assert_eq!(
+        look.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            download(base.slug, pack_id(base.run_id(32))),
+            download(base.slug, pack_id(base.run_id(31))),
+        ]
+    );
+    assert_eq!(
+        unit(&list(&host, &[base.slug]).json(), base.slug)["runs"],
+        33
+    );
+
+    // Neighbours whose creation times run against their ids: the listing's own order is
+    // kept, nothing is stopped by time, and no entry is lost.
+    let carried = pack_append(Some(&skipped), &[base.run(33)], &base.commits[..=33])
+        .unwrap()
+        .history;
+    let newest = pack_append(Some(&carried), &[base.run(34)], &base.commits[..=34])
+        .unwrap()
+        .history;
+    for (index, pack, created) in [(33, &carried, 50), (34, &newest, 10)] {
+        host.save(
+            base.slug,
+            &Saved {
+                created_at: run_time(base.run_id(33) * 10 + created),
+                ..base.saved(index, pack_id(base.run_id(index)), HISTORY_ARTIFACT)
+            },
+            &archive(&[(PACK_FILE, &serde_json::to_vec(pack).unwrap())]),
+        );
+    }
+    let look = ask(&host, &["history", "refresh", "--unit", base.slug]);
+    assert_eq!(look.code, Some(0), "{}", look.stderr);
+    assert_eq!(
+        look.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            download(base.slug, pack_id(base.run_id(34))),
+        ]
+    );
+    let answer = list(&host, &[base.slug]).json();
+    assert_eq!(unit(&answer, base.slug)["runs"], 35, "{}", answer["notes"]);
+}
+
+/// A repository whose newest compact file is `bytes`, saved after five good ones.
+fn refused_repository(host: &Host, slug: &'static str, seed: u64, newest: &[u8]) -> Base {
+    let base = Base::new(slug, seed, 6, 99);
+    host.add_repository(slug, 200 + seed);
+    let packs = base.packs();
+    for (index, pack) in packs.iter().enumerate().take(5) {
+        base.save_pack(host, index, pack);
+    }
+    host.save(
+        slug,
+        &base.saved(5, pack_id(base.run_id(5)), HISTORY_ARTIFACT),
+        newest,
+    );
+    base
+}
+
+#[test]
+fn forks_expiry_refused_credentials_oversized_archives_and_paths_are_refused_with_reasons() {
+    let host = Host::new(&"0".repeat(40));
+    let healthy = Base::new("acme/healthy", 10, 6, 99);
+    host.add_repository(healthy.slug, 110);
+    healthy.save_pack(&host, 5, &healthy.packs()[5]);
+    let answered = list(&host, &[healthy.slug]).json();
+    let still_answered = || {
+        let again = list(&host, &[healthy.slug]);
+        assert_eq!(again.requests, Vec::<String>::new());
+        assert_eq!(again.json()["rows"], answered["rows"]);
+    };
+
+    // A fork's artifact on a branch named like the base is never used, however new.
+    let fork = Base::new("acme/forked", 11, 6, 99);
+    host.add_repository(fork.slug, 111);
+    let packs = fork.packs();
+    fork.save_pack(&host, 5, &packs[5]);
+    let mut planted = budget_run(&"f".repeat(40), 99_999, 1, 2, |_| 999.0);
+    planted.repository = fork.slug.into();
+    let planted = MeasuredRun::new(planted);
+    let mut forked_commits = fork.commits.clone();
+    forked_commits.push(Commit::new(
+        "f".repeat(40),
+        "fork",
+        "Someone",
+        time(&run_time(999_000)),
+    ));
+    let poisoned = pack_append(Some(&packs[5]), &[planted], &forked_commits)
+        .unwrap()
+        .history;
+    host.save(
+        fork.slug,
+        &Saved {
+            fork: true,
+            run: 99_999,
+            head: &"f".repeat(40),
+            created_at: run_time(999_000),
+            ..fork.saved(5, 990_000, HISTORY_ARTIFACT)
+        },
+        &archive(&[(PACK_FILE, &serde_json::to_vec(&poisoned).unwrap())]),
+    );
+    let asked = list(&host, &[fork.slug]);
+    assert_eq!(
+        asked.requests,
+        [
+            format!("200 {}", listing(fork.slug, HISTORY_ARTIFACT)),
+            download(fork.slug, pack_id(fork.run_id(5))),
+        ]
+    );
+    let answer = asked.json();
+    assert_eq!(unit(&answer, fork.slug)["runs"], 6);
+    assert_eq!(row(&answer, fork.slug, "budget-000")["current"], 10.0);
+
+    // Each refusal names its reason, and every other repository is still answered.
+    let expired = refused_repository(&host, "acme/expired", 12, &archive(&[(PACK_FILE, b"{}")]));
+    host.repository(expired.slug, |repository| {
+        repository["gone"] = json!([pack_id(expired.run_id(5))]);
+    });
+    let pack = serde_json::to_vec(&expired.packs()[4]).unwrap();
+    // An archive over the limit whose file is small, and a small archive whose file is not.
+    let limit = 64 * 1024 * 1024;
+    refused_repository(
+        &host,
+        "acme/oversized",
+        13,
+        &zip_stored(&[(PACK_FILE, &pack), ("trace.bin", &vec![0; limit])]),
+    );
+    let mut bloated = vec![b' '; limit + 1];
+    bloated[..pack.len()].copy_from_slice(&pack);
+    refused_repository(
+        &host,
+        "acme/bloated",
+        16,
+        &archive(&[(PACK_FILE, &bloated)]),
+    );
+    refused_repository(
+        &host,
+        "acme/pathed",
+        14,
+        &archive(&[(PACK_FILE, &pack), ("nested/budget-history.json", &pack)]),
+    );
+    host.add_repository("acme/refused", 215);
+    host.repository("acme/refused", |repository| {
+        repository["refuse"] = json!(true)
+    });
+    for (slug, reason, requests) in [
+        ("acme/expired", "Artifact has expired", 2),
+        (
+            "acme/oversized",
+            "its archive is 67112090 bytes, over the 67108864 byte limit",
+            2,
+        ),
+        (
+            "acme/bloated",
+            "its member budget-history.json is over the 67108864 byte limit",
+            2,
+        ),
+        (
+            "acme/pathed",
+            "member \"nested/budget-history.json\" is not a plain file name",
+            2,
+        ),
+        ("acme/refused", "Bad credentials", 1),
+    ] {
+        let mut args = vec!["history", "list", "--json", "--unit", slug];
+        args.extend(WINDOW);
+        let asked = ask(&host, &args);
+        assert_eq!(asked.code, Some(3), "{slug}: {}", asked.stdout);
+        assert!(asked.stderr.contains(reason), "{slug}: {}", asked.stderr);
+        assert!(asked.stderr.contains(slug), "{slug}: {}", asked.stderr);
+        assert_eq!(
+            asked.requests.len(),
+            requests,
+            "{slug}: {:?}",
+            asked.requests
+        );
+        still_answered();
+    }
+}
+
+/// A ZIP archive whose members are stored, not compressed, so its size is theirs.
+fn zip_stored(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(&mut bytes);
+    for (name, content) in members {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(true);
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(content).unwrap();
+    }
+    writer.finish().unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn a_twenty_commit_repository_is_judged_over_its_newest_file_alone() {
+    let host = Host::new(&"0".repeat(40));
+    let base = Base::new("acme/limited", 20, 30, 99);
+    host.add_repository(base.slug, 120);
+    host.set_commits(base.slug, "main", base.listed());
+    // Two rolling files, as the base job saves them: the older one's commits reach back
+    // further than the newest's.
+    for newest in [24, 29] {
+        let runs = (newest - 19..=newest)
+            .map(|index| base.run(index).run)
+            .collect();
+        let mut history = rolling(runs);
+        history.repository = base.slug.into();
+        let history = serde_json::to_vec(&history).unwrap();
+        let run = serde_json::to_vec(&base.run(newest)).unwrap();
+        host.save(
+            base.slug,
+            &base.saved(newest, 700_000 + base.run_id(newest), RESULTS_ARTIFACT),
+            &archive(&[(ROLLING_FILE, &history), (RUN_FILE, &run)]),
+        );
+    }
+    let asked = list(&host, &[base.slug]);
+    assert_eq!(
+        asked.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            format!("200 {}", listing(base.slug, RESULTS_ARTIFACT)),
+            download(base.slug, 700_000 + base.run_id(29)),
+            commits(base.slug),
+        ],
+        "its empty history listing, its results, its newest file and its commits"
+    );
+    let answer = asked.json();
+    let held = unit(&answer, base.slug);
+    assert_eq!(held["limited"], true, "judged over that file's commits");
+    assert_eq!(held["runs"], 20);
+
+    // A window reaching past what is held asks for no more than an older file, and every
+    // judgement stands as it was.
+    let mut args = vec![
+        "history", "list", "--json", "--limit", "200", "--unit", base.slug,
+    ];
+    args.extend(["--since", "2026-01-01", "--until", "2026-12-01"]);
+    let wide = ask(&host, &args);
+    assert_eq!(wide.code, Some(0), "{}", wide.stderr);
+    assert!(
+        wide.requests
+            .iter()
+            .all(|request| *request == download(base.slug, 700_000 + base.run_id(24))),
+        "{:?}",
+        wide.requests
+    );
+    let after = list(&host, &[base.slug]);
+    assert_eq!(after.requests, Vec::<String>::new());
+    let judged = |answer: &Value| {
+        answer["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].clone(),
+                    row["state"].clone(),
+                    row["position"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(judged(&after.json()), judged(&answer));
+}

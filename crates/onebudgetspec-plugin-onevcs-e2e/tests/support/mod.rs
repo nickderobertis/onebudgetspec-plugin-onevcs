@@ -32,6 +32,88 @@ pub fn plugin() -> PathBuf {
         .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-plugin-onevcs"))
 }
 
+/// The built history provider, which the released core CLI finds on `PATH` by its name.
+pub fn provider() -> PathBuf {
+    std::env::var_os("PROVIDER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-provider"))
+}
+
+/// One artifact of a stand-in repository as GitHub's repository-wide listing gives it: the
+/// recorded `budget-results` artifact of `nickderobertis/onepipeline-ui`, its values
+/// written over.
+pub struct Saved<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub run: u64,
+    pub branch: &'a str,
+    pub head: &'a str,
+    pub created_at: String,
+    /// Uploaded by a run whose head is a fork's, whatever its branch is called.
+    pub fork: bool,
+    pub expired: bool,
+}
+
+/// `saved` as GitHub's repository-wide artifact listing gives it: the recorded entry, each
+/// field this journey sets written over one the recording carries.
+pub fn artifact_entry(slug: &str, repository_id: u64, saved: &Saved<'_>, size: usize) -> Value {
+    let mut entry: Value = serde_json::from_slice(
+        &std::fs::read(recorded("onepipeline-ui-budget-results.json")).unwrap(),
+    )
+    .unwrap();
+    let api = format!(
+        "https://api.github.com/repos/{slug}/actions/artifacts/{}",
+        saved.id
+    );
+    for (key, value) in [
+        ("id", json!(saved.id)),
+        ("name", json!(saved.name)),
+        ("size_in_bytes", json!(size)),
+        ("url", json!(api)),
+        ("archive_download_url", json!(format!("{api}/zip"))),
+        ("expired", json!(saved.expired)),
+        ("created_at", json!(saved.created_at)),
+        ("updated_at", json!(saved.created_at)),
+    ] {
+        assert!(entry.get(key).is_some(), "the recording carries {key}");
+        entry[key] = value;
+    }
+    let head_repository = if saved.fork {
+        repository_id + 1
+    } else {
+        repository_id
+    };
+    let run = &mut entry["workflow_run"];
+    for (key, value) in [
+        ("id", json!(saved.run)),
+        ("repository_id", json!(repository_id)),
+        ("head_repository_id", json!(head_repository)),
+        ("head_branch", json!(saved.branch)),
+        ("head_sha", json!(saved.head)),
+    ] {
+        assert!(
+            run.get(key).is_some(),
+            "the recording carries workflow_run.{key}"
+        );
+        run[key] = value;
+    }
+    entry
+}
+
+fn listed_newest_first(listing: &mut Value, entry: Value) {
+    let mut listed = listing.as_array().cloned().unwrap_or_default();
+    listed.push(entry);
+    listed.sort_by_key(|artifact| std::cmp::Reverse(artifact["id"].as_u64().unwrap()));
+    *listing = json!(listed);
+}
+
+/// The recorded fixtures: a real artifact listing entry and its archive.
+pub fn recorded(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recorded")
+        .join(name)
+}
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -129,6 +211,79 @@ impl Host {
             command.env("LLVM_PROFILE_FILE", profile);
         }
         command
+    }
+
+    /// A program reaching this host through the real `gh` on `PATH`, told
+    /// `GH_HOST=github.localhost` (the host `gh` addresses over plain HTTP) and
+    /// `HTTP_PROXY` naming this listener, with the built provider first on `PATH`.
+    pub fn through_gh(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let provider_directory = provider().parent().unwrap().to_path_buf();
+        let path = std::env::join_paths(
+            std::iter::once(provider_directory)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.root.path())
+            .env("ONEVCS_HOME", &self.home)
+            .env("GH_CONFIG_DIR", self.root.path().join("gh-config"))
+            .env("GH_HOST", "github.localhost")
+            .env("HTTP_PROXY", &self.url)
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            // `gh` would otherwise ask a desktop keyring over D-Bus.
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env("GH_TOKEN", "boundary-token")
+            .current_dir(self.root.path());
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        command
+    }
+
+    /// A repository the stand-in answers for, with no artifact or commit yet.
+    pub fn add_repository(&self, slug: &str, id: u64) {
+        self.update(|state| {
+            state["repos"][slug] = json!({"id": id, "artifacts": [], "commits": {}, "gone": []});
+        });
+    }
+
+    /// One upload: its archive, and its entry in the listing, which GitHub orders by id,
+    /// newest first, whatever its creation time.
+    pub fn save(&self, slug: &str, saved: &Saved<'_>, bytes: &[u8]) {
+        self.store_archive(saved.id, bytes);
+        self.update(|state| {
+            let repository = &mut state["repos"][slug];
+            let id = repository["id"].as_u64().unwrap();
+            let entry = artifact_entry(slug, id, saved, bytes.len());
+            listed_newest_first(&mut repository["artifacts"], entry);
+        });
+    }
+
+    /// One upload of `owner/repo` that the `history` verb lists by its name.
+    pub fn save_named(&self, saved: &Saved<'_>, bytes: &[u8]) {
+        self.store_archive(saved.id, bytes);
+        self.update(|state| {
+            let entry = artifact_entry(REPOSITORY, 4242, saved, bytes.len());
+            listed_newest_first(&mut state["named"][saved.name], entry);
+        });
+    }
+
+    fn store_archive(&self, id: u64, bytes: &[u8]) {
+        let path = self.root.path().join("archives").join(format!("{id}.zip"));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A branch's commits as GitHub lists them, newest first.
+    pub fn set_commits(&self, slug: &str, branch: &str, commits: Value) {
+        self.update(|state| state["repos"][slug]["commits"][branch] = commits);
+    }
+
+    /// Change what the stand-in holds of one repository.
+    pub fn repository(&self, slug: &str, change: impl FnOnce(&mut Value)) {
+        self.update(|state| change(&mut state["repos"][slug]));
     }
 
     pub fn state(&self) -> Value {
@@ -439,6 +594,19 @@ impl Repository {
     }
 }
 
+/// `second` seconds into November 2026, as RFC 3339: when fixture run `n` measured is
+/// second `10 n`.
+pub fn run_time(second: u64) -> String {
+    assert!(second < 29 * 86_400, "fixture times stay in November");
+    format!(
+        "2026-11-{:02}T{:02}:{:02}:{:02}Z",
+        1 + second / 86_400,
+        second / 3600 % 24,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
 /// A completed ordinary run: `rows` budgets, each measured by `value(row)`.
 pub fn budget_run(
     head: &str,
@@ -449,15 +617,7 @@ pub fn budget_run(
 ) -> BudgetRun {
     let threshold = 100.0;
     // Each run measures at its own time, as runs do: equal times would be one replay.
-    let at = |second: u64| {
-        let second = run_id * 10 + second;
-        format!(
-            "2026-11-01T{:02}:{:02}:{:02}Z",
-            second / 3600 % 24,
-            second / 60 % 60,
-            second % 60
-        )
-    };
+    let at = |second: u64| run_time(run_id * 10 + second);
     let (catalog, results): (Vec<_>, Vec<_>) = (0..rows)
         .map(|row| {
             let id = format!("budget-{row:03}");
