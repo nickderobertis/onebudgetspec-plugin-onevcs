@@ -782,7 +782,11 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
             .unwrap();
         assert_eq!(usage.status.code(), Some(2), "{usage:?}");
     }
-    for (base_ref, name) in [("refs/heads/main", ARTIFACT), ("main", " ")] {
+    for (base_ref, name, history_name) in [
+        ("refs/heads/main", ARTIFACT, "budget-history"),
+        ("main", " ", "budget-history"),
+        ("main", ARTIFACT, " "),
+    ] {
         let usage = host
             .command(support::plugin())
             .current_dir(repository.path())
@@ -800,6 +804,8 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
                 base_ref,
                 "--artifact-name",
                 name,
+                "--history-artifact-name",
+                history_name,
                 "--output",
                 "x.json",
             ])

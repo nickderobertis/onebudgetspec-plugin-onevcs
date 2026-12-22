@@ -31,7 +31,7 @@ use onevcs::host_query::{
     self, ArtifactRequest, CommitFacts, CommitSha, CommitsRequest, NamedArtifact,
     NamedArtifactsRequest, PositiveId, QueryCost, RepositorySlug, Timestamp,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// The largest archive, and the largest member of one, an entry reads: what onebudgetspec
@@ -324,10 +324,11 @@ fn plain(name: &str) -> bool {
 }
 
 // llmlint: ignore-block[invalid_states_unrepresentable] These are the provider protocol's own members as onebudgetspec writes them, strings it names repositories, branches, keys, commits and paths with; each is checked where it is used (a repository and key as onevcs's types, a commit as a `CommitSha`), and refused naming it.
+// llmlint: ignore-block[code_lands_in_the_domain_that_owns_it] onebudgetspec-core 0.3.4 declares only the asking side of this protocol: its request type is private and serialize-only and its `Cost` deserialize-only, so a provider program has no core type to read a request into or write a cost with and must name those members itself (a commit is written as core's own `Commit`); the provider journeys drive the released core CLI against this binary, which refuses any request or answer the two disagree on.
 /// One request of the provider protocol, as onebudgetspec sends it. Core declares the
-/// protocol and keeps its own request and answer types private, so these mirror them; the
-/// provider journeys hold them together, as the released core CLI refuses any answer its
-/// own types do not read.
+/// protocol and keeps its own request type private, so this names its members; the
+/// provider journeys hold the two together, as the released core CLI refuses any answer
+/// its own types do not read.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -361,32 +362,28 @@ enum Request {
 
 // llmlint: ignore-end[invalid_states_unrepresentable]
 
-/// A cost as the protocol writes one.
-#[derive(Serialize)]
-struct CostAnswer {
-    requests: u32,
-    charged: u32,
+/// `cost` as the protocol writes one: core's `Cost` is read but not written, so its two
+/// counts are written here under the names core reads them by.
+fn cost_answer(cost: Cost) -> Value {
+    serde_json::json!({ "requests": cost.requests(), "charged": cost.charged() })
 }
 
-impl From<Cost> for CostAnswer {
-    fn from(cost: Cost) -> Self {
-        Self {
-            requests: cost.requests(),
-            charged: cost.charged(),
-        }
+/// `listed` as the protocol writes a commit: core's own `Commit` as it serializes, with
+/// the commit's parents beside it.
+fn commit_answer(listed: &ListedCommit) -> Result<Value, ProviderError> {
+    let mut commit = serde_json::to_value(&listed.commit).map_err(|error| {
+        ProviderError::new(format!(
+            "the commit {} cannot be written: {error}",
+            listed.commit.sha
+        ))
+    })?;
+    if let Value::Object(members) = &mut commit {
+        members.insert("parents".into(), serde_json::json!(listed.parents));
     }
+    Ok(commit)
 }
 
-#[derive(Serialize)]
-struct CommitAnswer<'a> {
-    sha: &'a str,
-    summary: &'a str,
-    author: &'a str,
-    committed_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<&'a str>,
-    parents: &'a [String],
-}
+// llmlint: ignore-end[code_lands_in_the_domain_that_owns_it]
 
 /// Answer one protocol request with `provider`: the JSON answer, or why there is none.
 ///
@@ -420,7 +417,7 @@ pub fn answer(provider: &impl Provider, request: &[u8]) -> Result<Value, Provide
                 "complete": listing.complete,
                 "revision": listing.revision,
                 "unchanged": listing.unchanged,
-                "cost": CostAnswer::from(listing.cost),
+                "cost": cost_answer(listing.cost),
             })
         }
         Request::Entry {
@@ -431,7 +428,7 @@ pub fn answer(provider: &impl Provider, request: &[u8]) -> Result<Value, Provide
             let downloaded = provider.entry(&repository, &key, Path::new(&output))?;
             serde_json::json!({
                 "files": downloaded.files,
-                "cost": CostAnswer::from(downloaded.cost),
+                "cost": cost_answer(downloaded.cost),
             })
         }
         Request::Commits {
@@ -446,22 +443,15 @@ pub fn answer(provider: &impl Provider, request: &[u8]) -> Result<Value, Provide
             query.since = since;
             query.directory = directory.map(Into::into);
             let listing = provider.commits(&query)?;
-            let commits: Vec<CommitAnswer<'_>> = listing
+            let commits = listing
                 .commits
                 .iter()
-                .map(|listed| CommitAnswer {
-                    sha: &listed.commit.sha,
-                    summary: &listed.commit.summary,
-                    author: &listed.commit.author,
-                    committed_at: listed.commit.committed_at,
-                    url: listed.commit.url.as_deref(),
-                    parents: &listed.parents,
-                })
-                .collect();
+                .map(commit_answer)
+                .collect::<Result<Vec<_>, _>>()?;
             serde_json::json!({
                 "commits": commits,
                 "complete": listing.complete,
-                "cost": CostAnswer::from(listing.cost),
+                "cost": cost_answer(listing.cost),
             })
         }
     };

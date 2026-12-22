@@ -93,11 +93,13 @@ fn help_version_and_usage_errors_perform_no_work() {
                     "--base-sha",
                     "--workflow",
                     "--artifact-name",
+                    "--history-artifact-name",
                     "--output",
                 ] {
                     assert!(stdout.contains(flag), "{stdout}");
                 }
                 assert!(stdout.contains("RollingHistory"), "{stdout}");
+                assert!(stdout.contains("[default: budget-history]"), "{stdout}");
             }
             _ => {
                 assert_eq!(output.status.code(), Some(2));
