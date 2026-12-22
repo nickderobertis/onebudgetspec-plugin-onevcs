@@ -105,7 +105,8 @@ pub struct HistoryRequest {
     pub checkout: PathBuf,
 }
 
-/// The run and artifact a history came from.
+/// The run and artifact a history came from. The report also names the file read and how
+/// many base commits it holds, both taken from the [`SavedHistory`] beside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectedArtifact {
     /// The producing run.
@@ -116,10 +117,6 @@ pub struct SelectedArtifact {
     pub attempt: u64,
     /// The immutable artifact read.
     pub artifact_id: String,
-    /// How many base commits the file holds.
-    pub entries: usize,
-    /// The file read.
-    pub file: SavedFile,
 }
 
 /// Which saved file a history was read from, written as its file name.
@@ -148,19 +145,65 @@ impl Serialize for SavedFile {
     }
 }
 
+/// The compact file as downloaded, with what it holds. Its only constructor parses the bytes,
+/// so the pack is always the one those bytes hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactHistory {
+    bytes: Vec<u8>,
+    pack: HistoryPack,
+}
+
+impl CompactHistory {
+    /// Reads a compact file's bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the bytes are not a [`HistoryPack`].
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, serde_json::Error> {
+        let pack = serde_json::from_slice(&bytes)?;
+        Ok(Self { bytes, pack })
+    }
+
+    /// The file as downloaded, which is what is written.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// What it holds.
+    #[must_use]
+    pub fn pack(&self) -> &HistoryPack {
+        &self.pack
+    }
+}
+
 /// The file a read found, as it was saved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SavedHistory {
-    /// The compact file: its bytes as downloaded, which are what is written, and what they
-    /// hold.
-    Compact {
-        /// The file as downloaded.
-        bytes: Vec<u8>,
-        /// What it holds.
-        pack: Box<HistoryPack>,
-    },
+    /// The compact file.
+    Compact(Box<CompactHistory>),
     /// The 20-commit file.
     Rolling(RollingHistory),
+}
+
+impl SavedHistory {
+    /// Which file it is.
+    #[must_use]
+    pub fn file(&self) -> SavedFile {
+        match self {
+            Self::Compact(_) => SavedFile::Compact,
+            Self::Rolling(_) => SavedFile::Rolling,
+        }
+    }
+
+    /// How many base commits it holds.
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        match self {
+            Self::Compact(compact) => compact.pack().len(),
+            Self::Rolling(history) => history.runs.len(),
+        }
+    }
 }
 
 /// A listed run, and why it did not contribute.
@@ -175,15 +218,13 @@ pub struct Disclosure {
 }
 
 /// How the read ended.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Resolution {
     /// A history whose provenance was proven.
     Available {
         /// Where it came from.
         selected: SelectedArtifact,
         /// The history, which is written to the output file rather than to the report.
-        #[serde(skip)]
         history: SavedHistory,
     },
     /// No history: the caller's baseline is unavailable, or its base history starts fresh.
@@ -191,6 +232,39 @@ pub enum Resolution {
         /// Why.
         reason: String,
     },
+}
+
+/// A resolution as the report writes it: the selected artifact with the file it held and
+/// that file's commit count, read from the history rather than stored beside it.
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+enum ResolutionReport<'a> {
+    Available { selected: SelectedReport<'a> },
+    Unavailable { reason: &'a str },
+}
+
+#[derive(Serialize)]
+struct SelectedReport<'a> {
+    #[serde(flatten)]
+    artifact: &'a SelectedArtifact,
+    entries: usize,
+    file: SavedFile,
+}
+
+impl Serialize for Resolution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Available { selected, history } => ResolutionReport::Available {
+                selected: SelectedReport {
+                    artifact: selected,
+                    entries: history.entries(),
+                    file: history.file(),
+                },
+            },
+            Self::Unavailable { reason } => ResolutionReport::Unavailable { reason },
+        }
+        .serialize(serializer)
+    }
 }
 
 /// What one read did, written as JSON on standard output whichever way it ended.
@@ -443,9 +517,9 @@ impl Spent {
             .parse::<PositiveId>()
             .map_err(|reason| format!("artifact id: {reason}"))?;
         let archive = self.download(request, id)?;
-        let bytes = member(&archive, PACK_FILE)?;
-        let pack: HistoryPack = serde_json::from_slice(&bytes)
+        let compact = CompactHistory::parse(member(&archive, PACK_FILE)?)
             .map_err(|error| format!("it is not a compact history: {error}"))?;
+        let pack = compact.pack();
         if pack.repository() != request.repository.as_str() || pack.base_ref() != request.base_ref {
             return Err(format!(
                 "it names {} on {}, not the requested {} on {}",
@@ -488,16 +562,8 @@ impl Spent {
             head_sha: artifact.head_sha.as_str().to_owned(),
             attempt: u64::from(newest.run.attempt),
             artifact_id: artifact.id.clone(),
-            entries: pack.len(),
-            file: SavedFile::Compact,
         };
-        Ok((
-            SavedHistory::Compact {
-                bytes,
-                pack: Box::new(pack),
-            },
-            selected,
-        ))
+        Ok((SavedHistory::Compact(Box::new(compact)), selected))
     }
 
     fn add(&mut self, cost: QueryCost) {
@@ -592,8 +658,6 @@ impl Spent {
             head_sha: run.head_sha.as_str().to_owned(),
             attempt: run.run_attempt,
             artifact_id: artifact.id,
-            entries: history.runs.len(),
-            file: SavedFile::Rolling,
         };
         Ok((history, selected))
     }
@@ -828,13 +892,13 @@ fn write_output(history: &SavedHistory, output: &Path) -> Result<(), String> {
     };
     let mut file =
         tempfile::NamedTempFile::new_in(output_parent(output)).map_err(|error| failed(&error))?;
-    let bytes = match history {
-        SavedHistory::Compact { bytes, .. } => bytes.clone(),
+    match history {
+        SavedHistory::Compact(compact) => file.write_all(compact.bytes()),
         SavedHistory::Rolling(history) => {
-            serde_json::to_vec(history).map_err(|error| failed(&error))?
+            file.write_all(&serde_json::to_vec(history).map_err(|error| failed(&error))?)
         }
-    };
-    file.write_all(&bytes).map_err(|error| failed(&error))?;
+    }
+    .map_err(|error| failed(&error))?;
     file.persist(output).map_err(|error| failed(&error))?;
     Ok(())
 }
