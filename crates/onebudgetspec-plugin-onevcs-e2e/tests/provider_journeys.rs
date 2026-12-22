@@ -754,7 +754,6 @@ fn folder_settings(repository: &str, folder: &std::path::Path) -> String {
 }
 
 #[test]
-#[ignore = "needs onevcs's read of a checkout's branch and cleanliness (manager ruling a30)"]
 fn the_provider_answers_for_the_checkout_it_is_asked_from() {
     let host = Host::new(&"0".repeat(40));
     let base = Base::new("acme/checkout", 30, 6, 99);
@@ -1034,6 +1033,7 @@ fn the_protocol_answers_each_request_or_names_why_it_cannot() {
 
     // `workspace` reads the checkout through onevcs: a directory that is no checkout, one
     // with no commit, and one whose origin names no host onevcs knows are each refused.
+    let asked_before = host.requests();
     let elsewhere = tempfile::tempdir().unwrap();
     let workspace = |directory: &std::path::Path| {
         refusal(&host, &json!({"op": "workspace", "directory": directory}))
@@ -1045,6 +1045,28 @@ fn the_protocol_answers_each_request_or_names_why_it_cannot() {
     local.commit();
     local.git(&["remote", "add", "origin", "/srv/git/local.git"]);
     assert!(workspace(local.path()).contains("names no repository onevcs knows a host for"));
-    // Its branch and cleanliness wait for onevcs's read of them (manager ruling a30).
-    assert!(workspace(checkout.path()).contains("onevcs 0.77 publishes no read"));
+    // A detached checkout has no branch to name.
+    let detached = checkout_of("acme/detached");
+    let at = detached.commit();
+    detached.git(&["checkout", "--quiet", "--detach", &at]);
+    assert!(workspace(detached.path()).contains("has no branch checked out"));
+    assert_eq!(host.requests(), asked_before, "a refusal asks nothing");
+
+    // A checkout is answered with its repository, commit, branch and cleanliness.
+    let (code, answer, stderr) =
+        provide(&host, &json!({"op": "workspace", "directory": directory}));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        answer,
+        json!({"repository": "github.com/acme/protocol", "head_sha": heads[3],
+               "head_ref": "main", "clean": true})
+    );
+    std::fs::write(checkout.path().join("draft.txt"), "draft").unwrap();
+    let (_, dirty, _) = provide(&host, &json!({"op": "workspace", "directory": directory}));
+    assert_eq!(dirty["clean"], json!(false));
+    assert_eq!(
+        host.requests(),
+        asked_before,
+        "a checkout asks the host nothing"
+    );
 }

@@ -2,50 +2,48 @@
 use std::path::Path;
 
 use onebudgetspec_core::history::provider::{ListedCommit, Workspace};
-use onevcs::history;
+use onevcs::history::{self, HeadRef};
 use onevcs::host_query::{CommitSha, Timestamp};
 
 use crate::provider::{listed_commit, sha};
 
 /// The checkout of `directory`: the repository its origin names, as onebudgetspec names one
 /// (`github.com/OWNER/NAME`), the commit and branch it has checked out, and whether it
-/// holds uncommitted changes.
+/// holds uncommitted changes, all from onevcs's one read of the checkout.
 pub(crate) fn workspace(directory: &Path) -> Result<Workspace, String> {
-    let head = history::commit(directory, "HEAD")
-        .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?
-        .ok_or_else(|| format!("{} has no commit checked out", directory.display()))?;
-    let facts = history::commit_facts(directory, head.parents.first(), &head.id, true)
+    let state = history::checkout_state(directory)
         .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?;
-    let repository = facts
-        .iter()
-        .find(|commit| commit.sha.as_str() == head.id.0)
-        .and_then(|commit| repository_of(commit.url.as_deref()?))
+    let repository = state
+        .identity
+        .filter(|identity| hosted_here(identity))
         .ok_or_else(|| {
             format!(
                 "{}'s origin names no repository onevcs knows a host for; set `repositories` in onebudgetspec.yaml",
                 directory.display()
             )
         })?;
-    let checked_out = checked_out(directory)
-        .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?;
+    let HeadRef::Branch(branch) = state.head_ref else {
+        return Err(format!(
+            "{} has no branch checked out; check out the branch being measured",
+            directory.display()
+        ));
+    };
     Ok(Workspace::new(
-        format!("{}/{repository}", crate::provider::HOST),
-        head.id.0,
-        checked_out.branch.ok_or_else(|| {
-            format!(
-                "{} has no branch checked out; check out the branch being measured",
-                directory.display()
-            )
-        })?,
-        checked_out.clean,
+        repository,
+        state.head.0,
+        branch,
+        state.clean,
     ))
 }
 
-/// `OWNER/NAME` of a commit's page, `https://github.com/OWNER/NAME/commit/SHA`.
-fn repository_of(url: &str) -> Option<String> {
-    let path = url.split_once("://")?.1.split_once('/')?.1;
-    let (repository, _) = path.split_once("/commit/")?;
-    (repository.split('/').count() == 2).then(|| repository.to_owned())
+/// Whether onevcs's identity of a checkout is a repository on [`crate::provider::HOST`],
+/// `github.com/OWNER/NAME`, rather than a local origin's path or another host's repository.
+fn hosted_here(identity: &str) -> bool {
+    identity
+        .strip_prefix(crate::provider::HOST)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'))
 }
 
 /// The commits of `base_ref` in the checkout at `directory`, newest first: after `after`
@@ -70,21 +68,4 @@ pub(crate) fn commits(
         .filter(|facts| since.is_none_or(|since| facts.committed_at.instant() >= since.instant()))
         .map(|facts| listed_commit(facts).map_err(|error| error.reason))
         .collect()
-}
-
-/// The branch a checkout has checked out, where it has one, and whether its worktree is
-/// clean.
-struct CheckedOut {
-    branch: Option<String>,
-    clean: bool,
-}
-
-/// The one read the branch and cleanliness come from. onevcs 0.77 publishes no read of
-/// either, so this refuses, naming why, until the onevcs release that adds one (manager
-/// ruling a30): neither is read here around onevcs.
-fn checked_out(_directory: &Path) -> Result<CheckedOut, String> {
-    Err(
-        "its branch and uncommitted changes cannot be read: onevcs 0.77 publishes no read of a checkout's branch or cleanliness"
-            .into(),
-    )
 }

@@ -77,10 +77,6 @@ host per repository is in its README: nothing on a filled cache, one free listin
 is new, and two charged requests for a new commit or a first load of a repository that saves the
 compact file.
 
-> `workspace` needs onevcs's read of a checkout's branch and cleanliness, which onevcs 0.77
-> does not publish: until it does, `workspace` refuses with that reason, so a checkout with
-> no `repositories` setting and `check --record` cannot use this provider yet.
-
 ## History verb
 
 ```sh
