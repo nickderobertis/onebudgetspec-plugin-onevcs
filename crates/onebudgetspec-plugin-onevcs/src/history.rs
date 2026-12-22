@@ -18,9 +18,10 @@
 //! that listing as one request however many pages it read. A base run's artifacts fit one
 //! page, so neither arises in ordinary use.
 use std::{
-    fs,
+    fmt, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use onebudgetspec_core::comparison::{RollingHistory, validate_history};
@@ -40,6 +41,38 @@ pub const ROLLING_HISTORY_FILE: &str = onebudgetspec_core::history::ROLLING_FILE
 const LISTED_RUNS: u32 = 20;
 /// The artifact the compact file is saved in when `--history-artifact-name` names none.
 pub const DEFAULT_HISTORY_ARTIFACT: &str = onebudgetspec_core::history::DEFAULT_HISTORY_ARTIFACT;
+
+/// Why a request naming a nested base ref or a blank artifact is refused before any read.
+pub const USAGE_REFUSAL: &str = "--base-ref must be a bare branch name, and neither --artifact-name nor --history-artifact-name may be blank";
+
+/// An artifact's name, matched exactly against the host's listing; never blank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactName(String);
+
+impl ArtifactName {
+    /// The name as the host lists it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ArtifactName {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name.trim().is_empty() {
+            return Err("an artifact name may not be blank".into());
+        }
+        Ok(Self(name.to_owned()))
+    }
+}
+
+impl fmt::Display for ArtifactName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
 /// The rolling lookup's REST bound: a listing and two runs' artifact list and download, so a
 /// failed upload can fall back to the run before it. The first valid file is the answer and
@@ -65,9 +98,9 @@ pub struct HistoryRequest {
     /// The workflow whose push runs are read.
     pub workflow: PositiveId,
     /// The artifact holding [`ROLLING_HISTORY_FILE`].
-    pub artifact_name: String,
+    pub artifact_name: ArtifactName,
     /// The artifact holding [`PACK_FILE`], read first.
-    pub history_artifact_name: String,
+    pub history_artifact_name: ArtifactName,
     /// The full-history checkout that proves ancestry.
     pub checkout: PathBuf,
 }
@@ -188,6 +221,14 @@ impl HistoryReport {
     }
 }
 
+/// Refuse before reading, clearing `output` as [`read_to_file`] does, so a caller that
+/// could not build a [`HistoryRequest`] answers the same way a refused one does.
+#[must_use]
+pub fn refuse_to_file(reason: String, output: &Path) -> HistoryReport {
+    let reason = clear_output(output).err().unwrap_or(reason);
+    HistoryReport::unavailable(reason, Spent::default())
+}
+
 /// Read the history and write it to `output`; `output` afterwards holds this read's
 /// history or does not exist, so a stale file cannot pass for this read's answer.
 #[must_use]
@@ -208,15 +249,8 @@ pub fn read_to_file(request: &HistoryRequest, output: &Path) -> HistoryReport {
 #[must_use]
 pub fn read(request: &HistoryRequest) -> HistoryReport {
     let mut spent = Spent::default();
-    if request.base_ref.trim().is_empty()
-        || request.base_ref.starts_with("refs/")
-        || request.artifact_name.trim().is_empty()
-        || request.history_artifact_name.trim().is_empty()
-    {
-        return HistoryReport::unavailable(
-            "--base-ref must be a bare branch name, and neither --artifact-name nor --history-artifact-name may be blank".into(),
-            spent,
-        );
+    if request.base_ref.trim().is_empty() || request.base_ref.starts_with("refs/") {
+        return HistoryReport::unavailable(USAGE_REFUSAL.into(), spent);
     }
     if !CREDENTIALS
         .iter()
@@ -327,7 +361,7 @@ impl Spent {
     ) -> Option<(SavedHistory, SelectedArtifact)> {
         let listing = host_query::named_artifacts(&NamedArtifactsRequest {
             repo: request.repository.clone(),
-            name: request.history_artifact_name.clone(),
+            name: request.history_artifact_name.as_str().to_owned(),
             after: None,
             if_changed_from: None,
             max_pages: 1,
@@ -597,7 +631,7 @@ impl Spent {
         let named: Vec<_> = page
             .artifacts
             .into_iter()
-            .filter(|artifact| artifact.name == request.artifact_name)
+            .filter(|artifact| artifact.name == request.artifact_name.as_str())
             .collect();
         if named.is_empty() {
             return Err(format!(

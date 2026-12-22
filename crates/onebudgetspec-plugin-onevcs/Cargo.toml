@@ -12,9 +12,11 @@ include = ["src/**", "Cargo.toml", "CHANGELOG.md", "../../README.md", "../../LIC
 name = "onebudgetspec-plugin-onevcs"
 path = "src/main.rs"
 
+# llmlint: ignore-block[new_command_or_client_gets_its_own_project] The provider must be installed by the plugin's own `cargo install`, which installs one package's binaries together, so it is a second `[[bin]]` of this crate; its journeys sit in the e2e project beside the plugin's, which builds both.
 [[bin]]
 name = "onebudgetspec-provider"
 path = "src/bin/provider.rs"
+# llmlint: ignore-end[new_command_or_client_gets_its_own_project]
 
 # Dependencies whose types or trait impls appear in this crate's public API are declared
 # here, not inherited from the workspace: adopting a new version then changes this
