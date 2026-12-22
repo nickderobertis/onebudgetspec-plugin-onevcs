@@ -1,24 +1,32 @@
-//! Remote transport for onebudgetspec reports, over onevcs and local git.
+//! onebudgetspec's transport over onevcs: version control and its host are reached through
+//! onevcs alone, and nothing here starts `git` or `gh` itself.
 //!
 //! Budget semantics stay in `onebudgetspec-core`, whose wire types these functions take
-//! and return unchanged. This crate adds exactly two transports:
+//! and return unchanged. This crate adds:
 //!
-//! - [`reporter`] answers a `PublishRequest` with a `DeliveryResult`, keeping one standing
-//!   comment per destination and key.
-//! - [`history`] reads one saved `RollingHistory` from a base-branch workflow run's
-//!   artifact, proving its provenance with host facts and local git ancestry.
+//! - [`reporter`], which answers a `PublishRequest` with a `DeliveryResult`, keeping one
+//!   standing comment per destination and key.
+//! - [`history`], which reads one saved history, the compact file or else the 20-commit
+//!   `RollingHistory`, from a base-branch run's artifact, proving its provenance with host
+//!   facts and the checkout's ancestry.
+//! - [`provider`], the history provider: [`OnevcsProvider`] implements
+//!   `onebudgetspec_core::history::provider::Provider`, and the `onebudgetspec-provider`
+//!   binary speaks the same thing as the provider protocol.
 //!
-//! A transport failure is an answer rather than a change to a budget verdict: neither
-//! module reads or alters one.
+//! A transport failure is an answer rather than a change to a budget verdict: no module
+//! reads or alters one.
 //!
 //! # Compatibility
 //!
-//! This crate requires `onebudgetspec-core` 0.2. Because its public API takes and returns
-//! core types, that is a breaking change: a consumer still on `onebudgetspec-core` 0.1 must
-//! move to 0.2 together with this crate. Release 0.1.2 already carried that requirement
-//! though published as a patch; 0.2.0 is the release that marks it as breaking.
+//! This crate requires `onebudgetspec-core` 0.3 and `onevcs` 0.77. Because its public API
+//! takes and returns both libraries' types, adopting them is a breaking change: a consumer
+//! moves to them together with this crate.
 
 pub mod history;
+pub mod provider;
 pub mod reporter;
 
 mod ancestry;
+mod checkout;
+
+pub use provider::OnevcsProvider;

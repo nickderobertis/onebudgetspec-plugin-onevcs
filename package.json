@@ -5,7 +5,7 @@
   "devDependencies": {
     "@octokit/graphql-schema": "15.26.1",
     "@octokit/openapi-types": "29.0.1",
-    "@onebudgetspec/cli": "0.1.6",
+    "@onebudgetspec/cli": "0.3.3",
     "graphql": "16.15.0",
     "nx": "24.0.4"
   }

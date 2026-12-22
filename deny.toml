@@ -5,6 +5,12 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # chrono is unmaintained, not vulnerable, and reaches this crate through
+  # onebudgetspec-core's public types (ListedEntry.created_at, history::Commit), which use
+  # chrono's DateTime<Utc>. Remove once onebudgetspec-core moves off chrono.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is required by onebudgetspec-core's public types; unmaintained, not vulnerable" },
+]
 
 [licenses]
 version = 2

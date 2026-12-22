@@ -692,3 +692,77 @@ fn shared_dependency_requirements_match_the_published_crate() {
         )]
     );
 }
+
+/// What, in one Rust source, starts a process or names a host's API address: this crate
+/// reaches version control and its host through onevcs alone.
+fn reaches_around_onevcs(source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (number, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or_default();
+        let starts = code.contains("Command::new")
+            || (code.contains("process::") && code.contains("Command"))
+            || code.contains("\"git\"")
+            || code.contains("\"gh\"");
+        if starts || line.contains("api.github") {
+            found.push(format!("line {}: {}", number + 1, line.trim()));
+        }
+    }
+    found
+}
+
+fn scan_sources(directory: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                found.extend(
+                    reaches_around_onevcs(&source)
+                        .into_iter()
+                        .map(|hit| format!("{}: {hit}", path.display())),
+                );
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_published_crate_reaches_git_and_its_host_only_through_onevcs() {
+    let sources = root().join("crates/onebudgetspec-plugin-onevcs/src");
+    assert_eq!(
+        scan_sources(&sources),
+        Vec::<String>::new(),
+        "start no git or gh and name no host API address; go through onevcs"
+    );
+
+    // Each way of reaching around onevcs, planted in a copy of the sources, fails the scan.
+    for planted in [
+        "let out = std::process::Command::new(\"git\").arg(\"status\").output();",
+        "use std::process::{Command, Stdio};",
+        "let program = \"gh\";",
+        "const API: &str = \"https://api.github.com/repos\";",
+    ] {
+        let copy = tempfile::tempdir().unwrap();
+        let nested = copy.path().join("bin");
+        fs::create_dir(&nested).unwrap();
+        for entry in fs::read_dir(&sources).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, copy.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        fs::write(
+            nested.join("planted.rs"),
+            format!("fn planted() {{\n    {planted}\n}}\n"),
+        )
+        .unwrap();
+        let found = scan_sources(copy.path());
+        assert_eq!(found.len(), 1, "{planted}: {found:?}");
+        assert!(found[0].contains("planted.rs: line 2"), "{found:?}");
+    }
+}

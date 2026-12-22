@@ -3,10 +3,12 @@
 mod support;
 
 use onebudgetspec_core::comparison::{BudgetRun, ComparisonInput, RollingHistory};
-use serde_json::json;
+use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
+use onebudgetspec_core::measured::MeasuredRun;
+use serde_json::{Value, json};
 use support::{
-    ARTIFACT, HistoryAnswer, Host, ROLLING_FILE, Repository, archive, assert_conforms, budget_run,
-    carried_forward, rolling, rolling_archive,
+    ARTIFACT, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, ROLLING_FILE, Repository, Saved,
+    archive, assert_conforms, budget_run, carried_forward, rolling, rolling_archive, run_time,
 };
 
 /// A base-branch job as the action runs it: read, carry forward, then upload unless the
@@ -106,7 +108,7 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     assert_eq!(answer.report["status"], "available");
     assert_eq!(answer.report["selected"]["head_sha"], newest.as_str());
     assert_eq!(answer.report["selected"]["entries"], 20);
-    let requests = host.paths();
+    let requests = host.rolling_paths();
     assert_eq!(
         requests.len(),
         3,
@@ -131,7 +133,7 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     host.update(|state| state["head"] = json!(pull_head));
     let reported = host.report(&ComparisonInput {
         schema_version: 1,
-        current: budget_run(&pull_head, 900, 1, 100, |row| 40.0 + row as f64 / 10.0),
+        current: budget_run(&pull_head, 900, 1, 100, |row| 90.0 + row as f64 / 20.0),
         baseline: parsed.runs,
     });
     assert_eq!(reported.code, Some(0), "{}", reported.report);
@@ -139,16 +141,28 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     let rows = reported.report["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 100);
     assert!(rows.iter().all(|row| row["baseline_n"] == 20));
-    assert!(rows.iter().all(|row| row["flag"] == true));
+    assert!(rows.iter().all(|row| row["flag"] == true), "{}", rows[0]);
+    // Every one of the twenty entries is a baseline commit, and none is left out.
     let diagnostics = reported.report["diagnostics"].as_array().unwrap();
-    assert_eq!(diagnostics.len(), 20, "{diagnostics:?}");
     assert!(
-        diagnostics
+        diagnostics[0]
+            .as_str()
+            .unwrap()
+            .starts_with("baseline: 20 base commits"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
             .iter()
-            .all(|d| d.as_str().unwrap().starts_with("baseline provenance"))
+            .any(|d| d.as_str().unwrap().contains("left out")),
+        "{diagnostics:?}"
     );
     let body = host.comment_body(0);
-    assert!(body.contains("| budgets.yaml / budget-000 (ms) | within | 40.000"));
+    assert!(
+        body.contains("| **budget-000** | 90.0 ms<br>+300.0% (+11.4 SD) vs last 20 commits"),
+        "{body}"
+    );
+    assert!(body.contains("| Outside expected range |"), "{body}");
     assert!(
         !body.contains("provisional"),
         "twenty samples are not provisional"
@@ -171,7 +185,7 @@ fn a_failed_upload_leaves_the_prior_artifact_and_discloses_the_lost_entry() {
     let answer = answer_after(&host, &repository, &after);
     assert_eq!(answer.code, Some(0), "{}", answer.stderr);
     assert_eq!(answer.heads(), [first.clone(), second.clone()]);
-    assert_eq!(host.paths().len(), 4, "{:?}", host.paths());
+    assert_eq!(host.rolling_paths().len(), 4, "{:?}", host.rolling_paths());
     assert!(
         answer
             .reason_for("skipped", &failed)
@@ -190,7 +204,7 @@ fn a_failed_upload_leaves_the_prior_artifact_and_discloses_the_lost_entry() {
     assert_eq!(answer.heads(), [first, second, after]);
     assert_eq!(answer.disclosed("lost"), [failed]);
     assert_eq!(answer.disclosed("skipped"), Vec::<String>::new());
-    assert_eq!(host.paths().len(), 3);
+    assert_eq!(host.rolling_paths().len(), 3);
 }
 
 #[test]
@@ -239,13 +253,13 @@ fn concurrent_pushes_pick_by_ancestry_never_merge_and_exclude_divergent_runs() {
     );
     assert!(
         !host
-            .paths()
+            .rolling_paths()
             .iter()
             .any(|path| path.contains(&format!("/runs/{forked_run}/"))),
         "a divergent run's artifacts are never read: {:?}",
-        host.paths()
+        host.rolling_paths()
     );
-    assert_eq!(host.paths().len(), 3);
+    assert_eq!(host.rolling_paths().len(), 3);
 
     // Read from the divergent line itself, the other lineage is what is unrelated.
     let answer = answer_after(&host, &repository, &forked);
@@ -363,7 +377,7 @@ fn wrong_branch_workflow_event_and_incomplete_runs_are_never_read() {
     assert_eq!(answer.code, Some(0), "{}", answer.stderr);
     assert_eq!(answer.report["selected"]["run_id"], good.to_string());
     assert_eq!(answer.heads(), [head]);
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert!(
         !paths.iter().any(|path| path.contains("/runs/70")),
         "{paths:?}"
@@ -386,7 +400,7 @@ fn wrong_branch_workflow_event_and_incomplete_runs_are_never_read() {
         answer.stderr
     );
     assert_eq!(answer.report["status"], "unavailable");
-    assert_eq!(host.paths().len(), 1);
+    assert_eq!(host.rolling_paths().len(), 1);
 }
 
 /// Every embedded commit and identity is checked; a bad newest file falls back to the
@@ -469,7 +483,12 @@ fn invalid_or_unrelated_files_are_refused_whole_and_nothing_unrelated_reaches_co
         let reason = answer.reason_for("skipped", &head);
         assert!(reason.contains(why), "{name}: {reason}");
         assert_eq!(answer.disclosed("lost"), vec![head.clone()], "{name}");
-        assert_eq!(host.paths().len(), 5, "{name}: {:?}", host.paths());
+        assert_eq!(
+            host.rolling_paths().len(),
+            5,
+            "{name}: {:?}",
+            host.rolling_paths()
+        );
     }
 
     // The same file, unaltered, is the control: it is accepted, so each refusal above is
@@ -512,7 +531,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 
     // An artifact far too large is refused before it is downloaded.
     host.update(|state| state["artifacts"][run.to_string()] = json!([]));
@@ -523,7 +542,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 
     // Another artifact name is not this history.
     host.update(|state| state["artifacts"][run.to_string()] = json!([]));
@@ -560,8 +579,12 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
     let base = heads.last().unwrap().clone();
     let answer = answer_after(&host, &repository, &base);
     assert_eq!(answer.code, Some(1));
-    assert_eq!(host.paths().len(), 5, "{:?}", host.paths());
-    let downloads = host.paths().iter().filter(|p| p.ends_with("/zip")).count();
+    assert_eq!(host.rolling_paths().len(), 5, "{:?}", host.rolling_paths());
+    let downloads = host
+        .rolling_paths()
+        .iter()
+        .filter(|p| p.ends_with("/zip"))
+        .count();
     assert_eq!(downloads, 2);
     assert!(
         answer
@@ -611,7 +634,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("set GH_TOKEN or GITHUB_TOKEN"));
     assert_eq!(
-        host.paths().len(),
+        host.rolling_paths().len(),
         0,
         "no request is made without a credential"
     );
@@ -653,7 +676,7 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
         "{}",
         answer.stderr
     );
-    assert_eq!(host.paths().len(), 0);
+    assert_eq!(host.rolling_paths().len(), 0);
 
     // A shallow clone cannot prove ancestry, however good the file.
     let shallow = tempfile::tempdir().unwrap();
@@ -758,7 +781,11 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
             .unwrap();
         assert_eq!(usage.status.code(), Some(2), "{usage:?}");
     }
-    for (base_ref, name) in [("refs/heads/main", ARTIFACT), ("main", " ")] {
+    for (base_ref, name, history_name) in [
+        ("refs/heads/main", ARTIFACT, "budget-history"),
+        ("main", " ", "budget-history"),
+        ("main", ARTIFACT, " "),
+    ] {
         let usage = host
             .command(support::plugin())
             .current_dir(repository.path())
@@ -776,6 +803,8 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
                 base_ref,
                 "--artifact-name",
                 name,
+                "--history-artifact-name",
+                history_name,
                 "--output",
                 "x.json",
             ])
@@ -784,7 +813,7 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
         assert_eq!(usage.status.code(), Some(1), "{usage:?}");
         assert!(String::from_utf8_lossy(&usage.stderr).contains("bare branch name"));
     }
-    assert_eq!(host.paths().len(), 0);
+    assert_eq!(host.rolling_paths().len(), 0);
 }
 
 #[test]
@@ -833,7 +862,7 @@ fn the_request_bound_also_stops_a_download_and_listing_failures_are_counted() {
         "{}",
         answer.stderr
     );
-    assert_eq!(host.paths().len(), 5, "{:?}", host.paths());
+    assert_eq!(host.rolling_paths().len(), 5, "{:?}", host.rolling_paths());
     assert!(
         answer
             .reason_for("skipped", &good)
@@ -853,7 +882,7 @@ fn the_request_bound_also_stops_a_download_and_listing_failures_are_counted() {
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 }
 
 #[test]
@@ -885,6 +914,7 @@ fn an_output_that_cannot_be_written_leaves_no_file_and_says_so() {
     std::fs::create_dir(&locked).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
     let path = locked.join("rolling.json");
+    host.clear_requests();
     let answer = host.run_history(repository.path(), &head, &path);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(answer.code, Some(1), "{}", answer.report);
@@ -895,8 +925,9 @@ fn an_output_that_cannot_be_written_leaves_no_file_and_says_so() {
     );
     assert_eq!(answer.report["status"], "unavailable");
     assert_eq!(
-        answer.report["cost"]["rest_requests"], 3,
-        "the read's cost is still reported"
+        answer.report["cost"]["rest_requests"],
+        host.paths().len(),
+        "the read's cost is still reported, as every request the host received"
     );
     assert!(!path.exists());
 }
@@ -929,7 +960,7 @@ fn the_fallback_uses_exactly_one_file_the_first_valid_one() {
         vec![chosen.clone()],
         "only the chosen file's content"
     );
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert_eq!(
         paths.iter().filter(|p| p.ends_with("/zip")).count(),
         1,
@@ -995,7 +1026,7 @@ fn a_paginated_listing_can_pass_the_limit_and_then_nothing_further_starts() {
     assert!(answer.reason_for("skipped", &older).contains("not read"));
 
     // One listing plus six pages: over five, by the single call the check cannot enter.
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert_eq!(paths.len(), 7, "{paths:?}");
     assert!(
         !paths.iter().any(|path| path.ends_with("/zip")),
@@ -1007,8 +1038,8 @@ fn a_paginated_listing_can_pass_the_limit_and_then_nothing_further_starts() {
             .any(|path| path.contains(&format!("/runs/{older_run}/"))),
         "{paths:?}"
     );
-    // That listing succeeded, so its cost is whole.
-    assert_eq!(answer.report["cost"]["rest_requests"], 7);
+    // That listing succeeded, so its cost is whole: every request the host received.
+    assert_eq!(answer.report["cost"]["rest_requests"], host.paths().len());
 }
 
 /// The other documented limit: a failed query reports no cost, so a failure on a later page
@@ -1033,16 +1064,400 @@ fn a_later_page_failure_undercounts_only_by_the_documented_pages() {
     assert!(reason.contains("could not list its artifacts"), "{reason}");
     assert!(reason.contains("500"), "{reason}");
 
-    // The host saw the run listing and three artifact pages; the report holds the run
-    // listing and one request for the failed artifact listing.
-    assert_eq!(host.paths().len(), 4, "{:?}", host.paths());
+    // The host saw the run listing and three artifact pages; the report holds every
+    // request but the failed listing's pages after its first.
+    assert_eq!(host.rolling_paths().len(), 4, "{:?}", host.rolling_paths());
+    let later_pages = host
+        .rolling_paths()
+        .iter()
+        .filter(|path| path.contains("/artifacts"))
+        .count()
+        - 1;
     assert_eq!(
-        answer.report["cost"]["rest_requests"], 2,
+        answer.report["cost"]["rest_requests"],
+        host.paths().len() - later_pages,
         "{}",
         answer.report
     );
     assert_eq!(
         answer.report["cost"]["requests"].as_array().unwrap().len(),
-        2
+        host.paths().len() - later_pages
     );
+}
+
+/// The compact files a base job saves for `heads`, one per commit: the file before, and its
+/// commit's run (run id = position + 1), as the bytes it uploads.
+fn compact_files(heads: &[String]) -> Vec<Vec<u8>> {
+    let commits: Vec<Commit> = heads
+        .iter()
+        .enumerate()
+        .map(|(index, head)| {
+            let at = run_time((index as u64 + 1) * 10 - 5);
+            let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
+            Commit::new(
+                head.clone(),
+                format!("change {index}"),
+                "Fixture",
+                at.into(),
+            )
+        })
+        .collect();
+    let mut files = Vec::new();
+    let mut previous: Option<HistoryPack> = None;
+    for (index, head) in heads.iter().enumerate() {
+        let run = index as u64 + 1;
+        let measured = MeasuredRun::new(budget_run(head, run, 1, 3, |row| {
+            10.0 + run as f64 + row as f64 / 100.0
+        }));
+        let pack = pack_append(previous.as_ref(), &[measured], &commits[..=index])
+            .unwrap()
+            .history;
+        files.push(serde_json::to_vec(&pack).unwrap());
+        previous = Some(pack);
+    }
+    files
+}
+
+/// Save `file` as the compact artifact of `heads[index]`'s run.
+fn save_compact(host: &Host, name: &str, heads: &[String], index: usize, id: u64, file: &[u8]) {
+    host.save_named(
+        &Saved {
+            id,
+            name,
+            run: index as u64 + 1,
+            branch: "main",
+            head: &heads[index],
+            created_at: run_time((index as u64 + 1) * 10 + 3),
+            fork: false,
+            expired: false,
+        },
+        &archive(&[(PACK_FILE, file)]),
+    );
+}
+
+#[test]
+fn the_newest_compact_file_is_printed_whole_from_one_listing_and_one_download() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..25).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    for (index, file) in files.iter().enumerate().skip(22) {
+        save_compact(
+            &host,
+            HISTORY_ARTIFACT,
+            &heads,
+            index,
+            3000 + index as u64,
+            file,
+        );
+    }
+    let base = repository.commit();
+
+    let answer = answer_after(&host, &repository, &base);
+    assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+    assert_eq!(answer.report["status"], "available");
+    let selected = &answer.report["selected"];
+    assert_eq!(selected["file"], PACK_FILE);
+    assert_eq!(selected["entries"], 25);
+    assert_eq!(selected["head_sha"], heads[24].as_str());
+    assert_eq!(selected["artifact_id"], "3024");
+    assert_eq!(
+        host.paths(),
+        [
+            "/repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
+            "/repos/owner/repo/actions/artifacts/3024/zip",
+        ],
+        "only that artifact listing and that one file"
+    );
+
+    // The file as it was saved: every commit and all it carries.
+    let printed = answer.history.clone().unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_slice::<Value>(&files[24]).unwrap()
+    );
+    assert_conforms("history-pack", &printed);
+    let pack: HistoryPack = serde_json::from_value(printed).unwrap();
+    assert_eq!(pack.commits().len(), 25);
+    assert_eq!(pack.runs().len(), 25);
+    assert_eq!(
+        pack.commits()
+            .iter()
+            .map(|c| c.sha.clone())
+            .collect::<Vec<_>>(),
+        heads
+    );
+
+    // `--history-artifact-name` reads the artifact it names, and nothing else.
+    save_compact(&host, "custom-history", &heads, 23, 4023, &files[23]);
+    host.clear_requests();
+    let output = host.root.path().join("custom.json");
+    let run = host
+        .command(support::plugin())
+        .current_dir(repository.path())
+        .args(["history", "--repo", "owner/repo", "--base-ref", "main"])
+        .args([
+            "--base-sha",
+            &base,
+            "--workflow",
+            "42",
+            "--artifact-name",
+            ARTIFACT,
+        ])
+        .args(["--history-artifact-name", "custom-history", "--output"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["selected"]["artifact_id"], "4023");
+    assert_eq!(report["selected"]["entries"], 24);
+    assert_eq!(std::fs::read(&output).unwrap(), files[23]);
+    assert_eq!(
+        host.paths(),
+        [
+            "/repos/owner/repo/actions/artifacts?name=custom-history&per_page=100",
+            "/repos/owner/repo/actions/artifacts/4023/zip",
+        ]
+    );
+}
+
+#[test]
+fn a_compact_file_out_of_order_not_its_runs_own_or_off_the_base_is_refused_and_never_used() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..6).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    let base = repository.commit();
+
+    // Its commits out of the branch's order: two neighbours swapped in the file.
+    let mut swapped: Value = serde_json::from_slice(&files[5]).unwrap();
+    swapped["commits"].as_array_mut().unwrap().swap(1, 2);
+    let swapped = serde_json::to_vec(&swapped).unwrap();
+    // A divergent commit's file: its commit is not in the base's history.
+    let divergent = repository.divergent_commit(&heads[2]);
+    let mut off_base = heads[..3].to_vec();
+    off_base.push(divergent);
+    let off_base_files = compact_files(&off_base);
+
+    // Each case: its name, the commits its artifact is of, which one, the file, why it is
+    // refused, and whether it is downloaded before it is.
+    type Case<'a> = (&'a str, &'a [String], usize, &'a [u8], &'a str, bool);
+    let cases: [Case<'_>; 3] = [
+        (
+            "out of order",
+            &heads,
+            5,
+            &swapped,
+            "is not an ancestor of the next, so it is not in this branch's order",
+            true,
+        ),
+        (
+            "not its run's own",
+            &heads,
+            5,
+            &files[4],
+            &format!(
+                "it ends at run 5 of {}, not this artifact's run 6",
+                heads[4]
+            ),
+            true,
+        ),
+        (
+            "off the base",
+            &off_base,
+            3,
+            &off_base_files[3],
+            "its commit is not in the history of base head",
+            false,
+        ),
+    ];
+    for (name, line, index, file, why, downloaded) in cases {
+        host.update(|state| state["named"] = json!({}));
+        save_compact(&host, HISTORY_ARTIFACT, line, index, 5000, file);
+        let answer = answer_after(&host, &repository, &base);
+        assert_eq!(answer.code, Some(1), "{name}: {}", answer.report);
+        assert!(answer.history.is_none(), "{name}: never used");
+        let reason = answer.reason_for("skipped", &line[index]);
+        assert!(reason.contains(PACK_FILE), "{name}: {reason}");
+        assert!(reason.contains(why), "{name}: {reason}");
+        let fetched = host.paths().iter().any(|path| path.ends_with("/zip"));
+        assert_eq!(fetched, downloaded, "{name}: {:?}", host.paths());
+    }
+
+    // With a rolling file beside it, the refused compact file is disclosed and the rolling
+    // one is what is read.
+    let jobs = BaseJobs::new(&host, &repository, 3);
+    jobs.finish(&heads[5], None, true);
+    let answer = answer_after(&host, &repository, &base);
+    assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+    assert_eq!(answer.report["selected"]["file"], ROLLING_FILE);
+    assert_eq!(answer.heads(), [heads[5].clone()]);
+    assert!(
+        answer
+            .reason_for("skipped", &off_base[3])
+            .contains("its commit is not in the history of base head")
+    );
+}
+
+#[test]
+fn compact_artifacts_that_cannot_be_used_are_disclosed_and_the_rolling_file_is_read() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..3).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    let jobs = BaseJobs::new(&host, &repository, 3);
+    jobs.finish(&heads[2], None, true);
+    let base = repository.commit();
+    fn saved(id: u64, head: &str) -> Saved<'_> {
+        Saved {
+            id,
+            name: HISTORY_ARTIFACT,
+            run: 3,
+            branch: "main",
+            head,
+            created_at: run_time(33),
+            fork: false,
+            expired: false,
+        }
+    }
+    let other_repository = {
+        let mut run = budget_run(&heads[0], 1, 1, 1, |_| 1.0);
+        run.repository = "other/repo".into();
+        let at = chrono::DateTime::parse_from_rfc3339(&run_time(5)).unwrap();
+        let commit = Commit::new(heads[0].clone(), "change 0", "Fixture", at.into());
+        let pack = pack_append(None, &[MeasuredRun::new(run)], &[commit]).unwrap();
+        serde_json::to_vec(&pack.history).unwrap()
+    };
+    let unknown = "e".repeat(40);
+
+    // Each case: what the compact listing holds, and why its file is refused, where it is
+    // disclosed; the rolling file is read every time.
+    // Its name, how the listing is set up, the disclosed head and reason where one is
+    // disclosed, and whether the file was downloaded before it was refused.
+    type Case<'a> = (
+        &'a str,
+        Box<dyn Fn() + 'a>,
+        Option<(&'a str, &'a str)>,
+        bool,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "the listing fails",
+            Box::new(|| host.update(|state| state["named_status"] = json!(500))),
+            Some(("", "could not list the budget-history artifacts")),
+            false,
+        ),
+        (
+            "a fork's, and another branch's",
+            Box::new(|| {
+                let fork = Saved {
+                    fork: true,
+                    ..saved(6001, &heads[2])
+                };
+                host.save_named(&fork, &archive(&[(PACK_FILE, &files[2])]));
+                let branch = Saved {
+                    branch: "feature",
+                    ..saved(6002, &heads[2])
+                };
+                host.save_named(&branch, &archive(&[(PACK_FILE, &files[2])]));
+            }),
+            None,
+            false,
+        ),
+        (
+            "ancestry unproven",
+            Box::new(|| {
+                host.save_named(&saved(6003, &unknown), &archive(&[(PACK_FILE, &files[2])]))
+            }),
+            Some((unknown.as_str(), "its commit's ancestry is unproven")),
+            false,
+        ),
+        (
+            "expired",
+            Box::new(|| {
+                let expired = Saved {
+                    expired: true,
+                    ..saved(6004, &heads[2])
+                };
+                host.save_named(&expired, &archive(&[(PACK_FILE, &files[2])]));
+            }),
+            Some((heads[2].as_str(), "artifact 6004 has expired")),
+            false,
+        ),
+        (
+            "oversized",
+            Box::new(|| {
+                host.save_named(&saved(6005, &heads[2]), &archive(&[(PACK_FILE, &files[2])]));
+                host.update(|state| {
+                    state["named"][HISTORY_ARTIFACT][0]["size_in_bytes"] = json!(65 << 20);
+                });
+            }),
+            Some((heads[2].as_str(), "over the 67108864 byte limit")),
+            false,
+        ),
+        (
+            "another repository's",
+            Box::new(|| {
+                host.save_named(
+                    &saved(6006, &heads[2]),
+                    &archive(&[(PACK_FILE, &other_repository)]),
+                );
+            }),
+            Some((
+                heads[2].as_str(),
+                "it names other/repo on main, not the requested owner/repo on main",
+            )),
+            true,
+        ),
+        (
+            "not a compact history",
+            Box::new(|| host.save_named(&saved(6007, &heads[2]), &archive(&[(PACK_FILE, b"{}")]))),
+            Some((heads[2].as_str(), "it is not a compact history")),
+            true,
+        ),
+    ];
+    for (name, arrange, disclosed, downloaded) in cases {
+        host.update(|state| {
+            state["named"] = json!({});
+            state.as_object_mut().unwrap().remove("named_status");
+        });
+        arrange();
+        let answer = answer_after(&host, &repository, &base);
+        assert_eq!(answer.code, Some(0), "{name}: {}", answer.stderr);
+        assert_eq!(answer.report["selected"]["file"], ROLLING_FILE, "{name}");
+        assert_eq!(answer.heads(), [heads[2].clone()], "{name}");
+        let compact: Vec<&Value> = answer.report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d["reason"].as_str().unwrap().contains(HISTORY_ARTIFACT)
+                    || d["reason"].as_str().unwrap().contains(PACK_FILE)
+            })
+            .collect();
+        match disclosed {
+            Some((head, why)) => {
+                assert_eq!(compact.len(), 1, "{name}: {}", answer.report);
+                assert_eq!(compact[0]["head_sha"], head, "{name}");
+                assert!(
+                    compact[0]["reason"].as_str().unwrap().contains(why),
+                    "{name}: {}",
+                    compact[0]
+                );
+            }
+            None => assert_eq!(compact, Vec::<&Value>::new(), "{name}"),
+        }
+        let compact_downloads = host
+            .paths()
+            .iter()
+            .filter(|path| path.contains("/artifacts/600") && path.ends_with("/zip"))
+            .count();
+        assert_eq!(
+            compact_downloads,
+            usize::from(downloaded),
+            "{name}: {:?}",
+            host.paths()
+        );
+    }
 }
