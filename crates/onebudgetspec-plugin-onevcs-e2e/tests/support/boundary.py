@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
 """The external GitHub HTTP boundary, and the `gh` executable that forwards to it.
 
-`serve ROOT` answers from ROOT/state.json and logs requests to ROOT/requests.jsonl. Any other
-arguments are one `gh api` call, sent to BOUNDARY_HOST exactly as `gh` would send it.
+`serve ROOT` answers from ROOT/state.json and logs requests to ROOT/requests.jsonl. It is
+reached two ways: by the real `gh`, told `GH_HOST=github.localhost` and `HTTP_PROXY` naming
+this listener, so every request arrives here in proxy form with its headers, conditional
+ones included; and by this file run as `gh` (any arguments but `serve`), which sends one
+`gh api` call to BOUNDARY_HOST exactly as `gh` would.
+
 The run listing deliberately answers unfiltered: real onevcs decides what is eligible.
+`repos` in the state holds each repository the provider journeys read: its id, its
+artifacts newest id first as GitHub's repository-wide listing gives them (`workflow_run`
+included), its branches' commits newest first, the downloads that answer 410, and whether
+every request about it is refused. A listing's first page carries an `ETag`, and a request
+naming it in `If-None-Match` is answered 304, which GitHub does not charge for; an archive's
+bytes are served from `/objects/`, a redirect GitHub does not charge for and this log does
+not record.
 """
+import hashlib
 import http.server
 import json
 import os
@@ -12,10 +24,12 @@ from pathlib import Path
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # The author shape GitHub was recorded answering; see the plugin crate's AGENTS.md.
 WIRE = Path(__file__).resolve().parents[3] / 'onebudgetspec-plugin-onevcs/tests/fixtures/github-wire.json'
+API = 'https://api.github.com'
 
 
 def serve(root):
@@ -25,27 +39,44 @@ def serve(root):
 
         do_GET = do_POST = do_PATCH = lambda self: self.answer()
 
-        def reply(self, status, body):
+        def reply(self, status, body, headers=()):
+            self.status = status
             self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def answer(self):
+            # The real `gh` asks through this listener as a proxy: an absolute URL.
+            self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
             payload = json.loads(body) if body else {}
             state = json.loads((root / 'state.json').read_text())
             objects = re.fullmatch(r'/objects/(\d+)', self.path)
             if objects:
                 return self.reply(200, (root / 'archives' / (objects[1] + '.zip')).read_bytes())
-            with (root / 'requests.jsonl').open('a') as log:
-                log.write(json.dumps({'method': self.command, 'path': self.path}) + '\n')
-            if self.headers.get('Authorization', '') in ('', 'Bearer '):
+            self.status = None
+            try:
+                self.route(root, state, payload)
+            finally:
+                entry = {'method': self.command, 'path': self.path, 'status': self.status}
+                with (root / 'requests.jsonl').open('a') as log:
+                    log.write(json.dumps(entry) + '\n')
+
+        def route(self, root, state, payload):
+            if self.headers.get('Authorization', '') in ('', 'Bearer ', 'token '):
                 return self.fail(401, 'Bad credentials')
             if self.path == '/graphql':
                 return self.graphql(state, payload)
             if self.command in ('POST', 'PATCH'):
                 return self.write_comment(root, state, payload)
+            path, _, query = self.path.partition('?')
+            named = re.fullmatch(r'/repos/([^/]+/[^/]+)/(.*)', path)
+            if named and named[1] in state.get('repos', {}):
+                return self.read_repository(named[1], state['repos'][named[1]], named[2],
+                                            urllib.parse.parse_qs(query))
             return self.read_actions(state)
 
         def fail(self, status, message):
@@ -77,10 +108,56 @@ def serve(root):
             (root / 'state.json').write_text(json.dumps(state))
             self.reply(200, json.dumps(comment).encode())
 
+        def read_repository(self, slug, repo, rest, query):
+            if repo.get('refuse'):
+                return self.fail(401, 'Bad credentials')
+            if rest == 'actions/artifacts':
+                name = query.get('name', [None])[0]
+                listed = [a for a in repo.get('artifacts', []) if a['name'] == name]
+                return self.page(slug, rest, query, listed, repo.get('page_size'))
+            if rest == 'commits':
+                commits = repo.get('commits', {}).get(query['sha'][0], [])
+                since = query.get('since', [None])[0]
+                if since:
+                    commits = [c for c in commits if c['commit']['committer']['date'] >= since]
+                return self.page(slug, rest, query, commits, repo.get('page_size'))
+            archive = re.fullmatch(r'actions/artifacts/(\d+)/zip', rest)
+            if archive and int(archive[1]) in repo.get('gone', []):
+                return self.fail(410, 'Artifact has expired')
+            if archive:
+                return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
+            self.fail(404, 'Not Found')
+
+        def page(self, slug, rest, query, items, page_size):
+            size = page_size or int(query.get('per_page', ['30'])[0])
+            number = int(query.get('page', ['1'])[0])
+            data = json.dumps(items[(number - 1) * size:number * size]
+                              if rest == 'commits' else
+                              {'total_count': len(items),
+                               'artifacts': items[(number - 1) * size:number * size]}).encode()
+            etag = 'W/"%s"' % hashlib.sha256(data).hexdigest()
+            asked = self.headers.get('If-None-Match')
+            if asked is not None and asked.removeprefix('W/') == etag.removeprefix('W/'):
+                return self.reply(304, b'', [('ETag', etag)])
+            headers = [('ETag', etag), ('Content-Type', 'application/json; charset=utf-8')]
+            if number * size < len(items):
+                kept = {k: v[0] for k, v in query.items() if k != 'page'}
+                kept['page'] = str(number + 1)
+                headers.append(('Link', '<%s/repos/%s/%s?%s>; rel="next"'
+                                % (API, slug, rest, urllib.parse.urlencode(kept))))
+            self.reply(200, data, headers)
+
         def read_actions(self, state):
             path = self.path.split('?')[0]
             if '/workflows/' in path:
                 return self.reply(200, json.dumps({'workflow_runs': state['runs']}).encode())
+            if path == '/repos/owner/repo/actions/artifacts':
+                name = urllib.parse.parse_qs(self.path.partition('?')[2])['name'][0]
+                if 'named_status' in state:
+                    return self.fail(state['named_status'], 'artifact listing failed')
+                listed = state.get('named', {}).get(name, [])
+                return self.reply(200, json.dumps({'total_count': len(listed),
+                                                   'artifacts': listed}).encode())
             listed = re.fullmatch(r'/repos/owner/repo/actions/runs/(\d+)/artifacts', path)
             if listed and 'list_status' in state:
                 return self.fail(state['list_status'], 'artifact listing failed')
@@ -91,10 +168,7 @@ def serve(root):
                 return self.reply(200, json.dumps({'artifacts': artifacts}).encode())
             archive = re.fullmatch(r'/repos/owner/repo/actions/artifacts/(\d+)/zip', path)
             if archive:
-                self.send_response(302)
-                self.send_header('Location', '/objects/' + archive[1])
-                self.send_header('Content-Length', '0')
-                return self.end_headers()
+                return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
             self.fail(404, 'Not Found')
 
         def artifact_page(self, pages):
@@ -103,15 +177,12 @@ def serve(root):
             page = pages[number - 1]
             if isinstance(page, int):
                 return self.fail(page, 'artifact page failed')
-            data = json.dumps({'artifacts': page}).encode()
-            self.send_response(200)
+            headers = []
             if number < len(pages):
                 base = self.path.split('?')[0]
-                self.send_header('Link', '<https://api.github.com%s?per_page=100&page=%d>; rel="next"'
-                                 % (base, number + 1))
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+                headers.append(('Link', '<https://api.github.com%s?per_page=100&page=%d>; rel="next"'
+                                % (base, number + 1)))
+            self.reply(200, json.dumps({'artifacts': page}).encode(), headers)
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Host)
     (root / 'port.ready').write_text(str(server.server_port) + '\n')
@@ -124,6 +195,7 @@ def gh(args):
     include = '--include' in args
     method = 'GET'
     fields = {}
+    headers = {'Authorization': 'Bearer ' + os.environ.get('GH_TOKEN', '')}
     path = None
     while args:
         arg = args.pop(0)
@@ -132,16 +204,19 @@ def gh(args):
         elif arg in ('-f', '-F'):
             key, value = args.pop(0).split('=', 1)
             fields[key] = int(value) if arg == '-F' else value
+        elif arg == '-H':
+            name, value = args.pop(0).split(':', 1)
+            headers[name.strip()] = value.strip()
         elif arg != '--include':
             path = arg
-    path = path.removeprefix('https://api.github.com/')
+    path = path.removeprefix(API + '/')
     if path == 'graphql':
         method = 'POST'
         fields = {'query': fields.pop('query'), 'variables': fields}
     request = urllib.request.Request(
         os.environ['BOUNDARY_HOST'] + '/' + path,
         data=json.dumps(fields).encode() if fields else None,
-        headers={'Authorization': 'Bearer ' + os.environ.get('GH_TOKEN', '')},
+        headers=headers,
         method=method)
     try:
         response = urllib.request.urlopen(request)

@@ -9,7 +9,7 @@ publish = false
 assert_cmd.workspace = true
 jsonschema.workspace = true
 # Kept equal to the published crate's requirement; repo-checks fails on drift.
-onebudgetspec-core = "0.2.1"
+onebudgetspec-core = "0.3.3"
 tempfile.workspace = true
 serde_json.workspace = true
 zip.workspace = true

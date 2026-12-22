@@ -1,13 +1,17 @@
-//! One saved `RollingHistory`, read from one base-branch run's immutable artifact.
+//! One saved history, read from one base-branch run's immutable artifact: the compact
+//! file, else the 20-commit `RollingHistory`.
 //!
-//! Host facts select a run; the file's own entries must then agree with that run, and
-//! local git must prove every embedded commit reaches the requested base head. A file
-//! that fails any of it is refused whole rather than filtered: losing an entry is
-//! acceptable, and an unrelated entry is not.
+//! The compact file, [`PACK_FILE`], is read from the newest artifact named
+//! `--history-artifact-name` whose commit is in the base head's history: one listing and
+//! one download. Where a repository has no such artifact, the newest rolling file is read
+//! as before. Either way host facts select a run, the file's own entries must agree with
+//! that run, and the checkout must prove its commits are in the branch's order and reach
+//! the requested base head. A file that fails any of it is refused whole rather than
+//! filtered: losing an entry is acceptable, and an unrelated entry is not.
 //!
 //! # The request limit and its two known gaps
 //!
-//! A lookup stops before starting another listing or download once its reported cost has
+//! The rolling lookup stops before starting another listing or download once its reported cost has
 //! reached five REST requests. The check sits between onevcs calls, because onevcs's artifact
 //! listing follows every page before it returns. So one multi-page listing can pass the limit
 //! before the check sees it, and a failure on a later page reports no cost: the report counts
@@ -20,9 +24,10 @@ use std::{
 };
 
 use onebudgetspec_core::comparison::{RollingHistory, validate_history};
+use onebudgetspec_core::history::{HistoryPack, PACK_FILE};
 use onevcs::host_query::{
-    self, ArtifactRequest, CommitSha, HostArtifact, PositiveId, QueryCost, RepositorySlug, Run,
-    RunArtifactsRequest, RunsRequest,
+    self, ArtifactRequest, CommitSha, HostArtifact, NamedArtifact, NamedArtifactsRequest,
+    PositiveId, QueryCost, RepositorySlug, Run, RunArtifactsRequest, RunsRequest,
 };
 use serde::Serialize;
 
@@ -33,7 +38,10 @@ pub const ROLLING_HISTORY_FILE: &str = "rolling-history.json";
 
 /// The one listing page this reads; older runs are never walked.
 const LISTED_RUNS: u32 = 20;
-/// The whole lookup's REST bound: a listing and two runs' artifact list and download, so a
+/// The artifact the compact file is saved in when `--history-artifact-name` names none.
+pub const DEFAULT_HISTORY_ARTIFACT: &str = onebudgetspec_core::history::DEFAULT_HISTORY_ARTIFACT;
+
+/// The rolling lookup's REST bound: a listing and two runs' artifact list and download, so a
 /// failed upload can fall back to the run before it. The first valid file is the answer and
 /// files are never combined; the normal path is three reads.
 const MAX_REST_REQUESTS: u32 = 5;
@@ -58,6 +66,8 @@ pub struct HistoryRequest {
     pub workflow: PositiveId,
     /// The artifact holding [`ROLLING_HISTORY_FILE`].
     pub artifact_name: String,
+    /// The artifact holding [`PACK_FILE`], read first.
+    pub history_artifact_name: String,
     /// The full-history checkout that proves ancestry.
     pub checkout: PathBuf,
 }
@@ -75,6 +85,23 @@ pub struct SelectedArtifact {
     pub artifact_id: String,
     /// How many base commits the file holds.
     pub entries: usize,
+    /// The file read: [`PACK_FILE`] or [`ROLLING_HISTORY_FILE`].
+    pub file: String,
+}
+
+/// The file a read found, as it was saved.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SavedHistory {
+    /// The compact file: its bytes as downloaded, which are what is written, and what they
+    /// hold.
+    Compact {
+        /// The file as downloaded.
+        bytes: Vec<u8>,
+        /// What it holds.
+        pack: Box<HistoryPack>,
+    },
+    /// The 20-commit file.
+    Rolling(RollingHistory),
 }
 
 /// A listed run, and why it did not contribute.
@@ -98,7 +125,7 @@ pub enum Resolution {
         selected: SelectedArtifact,
         /// The history, which is written to the output file rather than to the report.
         #[serde(skip)]
-        history: RollingHistory,
+        history: SavedHistory,
     },
     /// No history: the caller's baseline is unavailable, or its base history starts fresh.
     Unavailable {
@@ -158,9 +185,10 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
     if request.base_ref.trim().is_empty()
         || request.base_ref.starts_with("refs/")
         || request.artifact_name.trim().is_empty()
+        || request.history_artifact_name.trim().is_empty()
     {
         return HistoryReport::unavailable(
-            "--base-ref must be a bare branch name and --artifact-name must not be blank".into(),
+            "--base-ref must be a bare branch name, and neither --artifact-name nor --history-artifact-name may be blank".into(),
             spent,
         );
     }
@@ -178,6 +206,16 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
         Ok(checkout) => checkout,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
     };
+    if let Some((history, selected)) = spent.read_compact(request, &checkout) {
+        return HistoryReport {
+            schema_version: 1,
+            resolution: Resolution::Available { selected, history },
+            skipped: spent.skipped,
+            lost: Vec::new(),
+            cost: spent.cost,
+        };
+    }
+    spent.rolling_from = spent.cost.rest_requests;
     let runs = match spent.list_runs(request) {
         Ok(runs) => runs,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
@@ -185,7 +223,7 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
     let candidates = spent.reachable(&checkout, &runs);
     let mut chosen = None;
     for (position, run) in candidates.iter().enumerate() {
-        if spent.cost.rest_requests >= MAX_REST_REQUESTS {
+        if spent.rolling_spent() >= MAX_REST_REQUESTS {
             for unread in &candidates[position..] {
                 spent.skip(
                     unread,
@@ -203,7 +241,7 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
         }
     }
     let Some((history, selected)) = chosen else {
-        let bound = if spent.cost.rest_requests >= MAX_REST_REQUESTS {
+        let bound = if spent.rolling_spent() >= MAX_REST_REQUESTS {
             format!(
                 "this lookup's limit of {MAX_REST_REQUESTS} REST requests was reached with no valid file; "
             )
@@ -221,7 +259,10 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
     let lost = lost_entries(&checkout, &candidates, &history);
     HistoryReport {
         schema_version: 1,
-        resolution: Resolution::Available { selected, history },
+        resolution: Resolution::Available {
+            selected,
+            history: SavedHistory::Rolling(history),
+        },
         skipped: spent.skipped,
         lost,
         cost: spent.cost,
@@ -233,9 +274,172 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
 struct Spent {
     cost: QueryCost,
     skipped: Vec<Disclosure>,
+    /// The requests made before the rolling lookup began, which its bound does not count.
+    rolling_from: u32,
 }
 
 impl Spent {
+    /// The requests the rolling lookup has made.
+    fn rolling_spent(&self) -> u32 {
+        self.cost.rest_requests - self.rolling_from
+    }
+
+    fn skip_artifact(&mut self, artifact: &NamedArtifact, reason: &str) {
+        self.skipped.push(Disclosure {
+            run_id: artifact.run_id.clone(),
+            head_sha: artifact.head_sha.as_str().to_owned(),
+            reason: reason.to_owned(),
+        });
+    }
+
+    /// The compact file of the newest artifact whose commit the base head reaches, proven;
+    /// `None` when there is none, every refusal disclosed.
+    fn read_compact(
+        &mut self,
+        request: &HistoryRequest,
+        checkout: &Checkout<'_>,
+    ) -> Option<(SavedHistory, SelectedArtifact)> {
+        let listing = host_query::named_artifacts(&NamedArtifactsRequest {
+            repo: request.repository.clone(),
+            name: request.history_artifact_name.clone(),
+            after: None,
+            if_changed_from: None,
+            max_pages: 1,
+        });
+        let listing = match listing {
+            Ok(listing) => {
+                self.add(listing.cost.clone());
+                listing
+            }
+            Err(error) => {
+                self.add(error.cost);
+                self.skipped.push(Disclosure {
+                    run_id: String::new(),
+                    head_sha: String::new(),
+                    reason: format!(
+                        "could not list the {} artifacts, so no {PACK_FILE} was read: {}",
+                        request.history_artifact_name, error.reason
+                    ),
+                });
+                return None;
+            }
+        };
+        for artifact in &listing.artifacts {
+            if !artifact.same_repository
+                || artifact.head_branch.as_deref() != Some(request.base_ref.as_str())
+            {
+                continue;
+            }
+            match checkout.relation_to_base(artifact.head_sha.as_str()) {
+                Relation::Ancestor => {}
+                Relation::Unrelated => {
+                    self.skip_artifact(
+                        artifact,
+                        &format!(
+                            "{PACK_FILE} was refused: its commit is not in the history of base head {}",
+                            request.base_sha.as_str()
+                        ),
+                    );
+                    continue;
+                }
+                Relation::Unknown(reason) => {
+                    self.skip_artifact(
+                        artifact,
+                        &format!(
+                            "{PACK_FILE} was refused: its commit's ancestry is unproven: {reason}"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            return match self.read_pack(request, checkout, artifact) {
+                Ok(found) => Some(found),
+                Err(reason) => {
+                    self.skip_artifact(artifact, &format!("{PACK_FILE} was refused: {reason}"));
+                    None
+                }
+            };
+        }
+        None
+    }
+
+    fn read_pack(
+        &mut self,
+        request: &HistoryRequest,
+        checkout: &Checkout<'_>,
+        artifact: &NamedArtifact,
+    ) -> Result<(SavedHistory, SelectedArtifact), String> {
+        if artifact.expired {
+            return Err(format!("artifact {} has expired", artifact.id));
+        }
+        if artifact.size_bytes > MAX_SAVED_BYTES {
+            return Err(format!(
+                "artifact {} is {} bytes, over the {MAX_SAVED_BYTES} byte limit",
+                artifact.id, artifact.size_bytes
+            ));
+        }
+        let id = artifact
+            .id
+            .parse::<PositiveId>()
+            .map_err(|reason| format!("artifact id: {reason}"))?;
+        let archive = self.download(request, id)?;
+        let bytes = member(&archive, PACK_FILE)?;
+        let pack: HistoryPack = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("it is not a compact history: {error}"))?;
+        if pack.repository() != request.repository.as_str() || pack.base_ref() != request.base_ref {
+            return Err(format!(
+                "it names {} on {}, not the requested {} on {}",
+                pack.repository(),
+                pack.base_ref(),
+                request.repository.as_str(),
+                request.base_ref
+            ));
+        }
+        let newest = pack
+            .run(pack.len().saturating_sub(1))
+            .ok_or_else(|| "it holds no runs".to_owned())?;
+        let commits: Vec<String> = pack
+            .commits()
+            .into_iter()
+            .map(|commit| commit.sha)
+            .collect();
+        if newest.run.head_sha != artifact.head_sha.as_str()
+            || newest.run.run_id != artifact.run_id
+            || commits.last().map(String::as_str) != Some(artifact.head_sha.as_str())
+        {
+            return Err(format!(
+                "it ends at run {} of {}, not this artifact's run {} of {}",
+                newest.run.run_id,
+                newest.run.head_sha,
+                artifact.run_id,
+                artifact.head_sha.as_str()
+            ));
+        }
+        if let Some(sha) = commits.iter().find(|sha| sha.parse::<CommitSha>().is_err()) {
+            return Err(format!("it names {sha:?}, which is not a commit"));
+        }
+        checkout.in_order(&commits).map_err(|out_of_order| {
+            format!(
+                "its commit {out_of_order} is not an ancestor of the next, so it is not in this branch's order"
+            )
+        })?;
+        let selected = SelectedArtifact {
+            run_id: artifact.run_id.clone(),
+            head_sha: artifact.head_sha.as_str().to_owned(),
+            attempt: u64::from(newest.run.attempt),
+            artifact_id: artifact.id.clone(),
+            entries: pack.len(),
+            file: PACK_FILE.to_owned(),
+        };
+        Ok((
+            SavedHistory::Compact {
+                bytes,
+                pack: Box::new(pack),
+            },
+            selected,
+        ))
+    }
+
     fn add(&mut self, cost: QueryCost) {
         self.cost.graphql_points += cost.graphql_points;
         self.cost.rest_requests += cost.rest_requests;
@@ -314,7 +518,7 @@ impl Spent {
                 artifact.id, artifact.size_bytes
             ));
         }
-        if self.cost.rest_requests >= MAX_REST_REQUESTS {
+        if self.rolling_spent() >= MAX_REST_REQUESTS {
             return Err(
                 "not downloaded: this read's request bound was reached, and older artifacts are never walked"
                     .into(),
@@ -329,6 +533,7 @@ impl Spent {
             attempt: run.run_attempt,
             artifact_id: artifact.id,
             entries: history.runs.len(),
+            file: ROLLING_HISTORY_FILE.to_owned(),
         };
         Ok((history, selected))
     }
@@ -410,24 +615,27 @@ impl Spent {
     }
 }
 
-/// The one member the base job's artifact is read for, without extracting anything.
-fn rolling_file(archive: &[u8]) -> Result<RollingHistory, String> {
+/// The one member `name` of an artifact, read without extracting anything.
+fn member(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .map_err(|error| format!("artifact is not a readable archive: {error}"))?;
     let member = archive
-        .by_name(ROLLING_HISTORY_FILE)
-        .map_err(|error| format!("artifact has no {ROLLING_HISTORY_FILE}: {error}"))?;
+        .by_name(name)
+        .map_err(|error| format!("artifact has no {name}: {error}"))?;
     let mut bytes = Vec::new();
     member
         .take(MAX_SAVED_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {ROLLING_HISTORY_FILE}: {error}"))?;
+        .map_err(|error| format!("cannot read {name}: {error}"))?;
     if bytes.len() as u64 > MAX_SAVED_BYTES {
-        return Err(format!(
-            "{ROLLING_HISTORY_FILE} is over the {MAX_SAVED_BYTES} byte limit"
-        ));
+        return Err(format!("{name} is over the {MAX_SAVED_BYTES} byte limit"));
     }
-    serde_json::from_slice(&bytes)
+    Ok(bytes)
+}
+
+/// The rolling file of a base job's artifact.
+fn rolling_file(archive: &[u8]) -> Result<RollingHistory, String> {
+    serde_json::from_slice(&member(archive, ROLLING_HISTORY_FILE)?)
         .map_err(|error| format!("{ROLLING_HISTORY_FILE} is not a rolling history: {error}"))
 }
 
@@ -551,7 +759,7 @@ fn clear_output(output: &Path) -> Result<(), String> {
     }
 }
 
-fn write_output(history: &RollingHistory, output: &Path) -> Result<(), String> {
+fn write_output(history: &SavedHistory, output: &Path) -> Result<(), String> {
     let failed = |error: &dyn std::fmt::Display| {
         format!(
             "cannot write {}: {error}; choose a writable --output file",
@@ -560,7 +768,12 @@ fn write_output(history: &RollingHistory, output: &Path) -> Result<(), String> {
     };
     let mut file =
         tempfile::NamedTempFile::new_in(output_parent(output)).map_err(|error| failed(&error))?;
-    let bytes = serde_json::to_vec(history).map_err(|error| failed(&error))?;
+    let bytes = match history {
+        SavedHistory::Compact { bytes, .. } => bytes.clone(),
+        SavedHistory::Rolling(history) => {
+            serde_json::to_vec(history).map_err(|error| failed(&error))?
+        }
+    };
     file.write_all(&bytes).map_err(|error| failed(&error))?;
     file.persist(output).map_err(|error| failed(&error))?;
     Ok(())

@@ -30,12 +30,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Write the newest rolling history a base head can prove it descends from.
+    /// Write the newest saved history a base head can prove it descends from.
     ///
-    /// Run it inside a full-history checkout. Exit 0: PATH holds schema-conforming
-    /// RollingHistory JSON. Exit 1: no eligible history, and PATH does not exist. Either
-    /// way, standard output is a JSON report of the selected artifact, every refused or
-    /// lost run with its reason, and the REST request cost.
+    /// Run it inside a full-history checkout. The compact file of the newest
+    /// --history-artifact-name artifact whose commit the base head reaches is read first;
+    /// where there is none, the newest rolling file. Exit 0: PATH holds the file read as
+    /// it was saved, a history-pack or a RollingHistory. Exit 1: no eligible history, and
+    /// PATH does not exist. Either way, standard output is a JSON report of the selected
+    /// artifact, every refused or lost run with its reason, and the REST request cost.
     History(HistoryArgs),
 }
 
@@ -56,7 +58,10 @@ struct HistoryArgs {
     /// Name of the artifact holding the rolling file.
     #[arg(long)]
     artifact_name: String,
-    /// Where to write the RollingHistory JSON.
+    /// Name of the artifact holding the compact file, read first.
+    #[arg(long, default_value = history::DEFAULT_HISTORY_ARTIFACT)]
+    history_artifact_name: String,
+    /// Where to write the history JSON.
     #[arg(long)]
     output: PathBuf,
 }
@@ -99,6 +104,7 @@ fn run_history(args: HistoryArgs) -> (io::Result<()>, ExitCode) {
         base_sha: args.base_sha,
         workflow: args.workflow,
         artifact_name: args.artifact_name,
+        history_artifact_name: args.history_artifact_name,
         checkout: PathBuf::from("."),
     };
     let report = history::read_to_file(&request, &args.output);

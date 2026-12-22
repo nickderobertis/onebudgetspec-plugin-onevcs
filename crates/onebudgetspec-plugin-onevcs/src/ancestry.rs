@@ -1,18 +1,19 @@
-//! Local git as the ancestry proof: no host request is made here.
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+//! The checkout as the ancestry proof, read through `onevcs::history`: no host request is
+//! made here, and no process is started by this crate.
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
+use onevcs::Sha;
+use onevcs::history;
 use onevcs::host_query::CommitSha;
 
-/// What local git can say about one commit relative to another.
+/// What the checkout can say about one commit relative to another.
 pub(crate) enum Relation {
     /// The first commit is the second, or one of its ancestors.
     Ancestor,
     /// Both commits are known and the first is not an ancestor of the second.
     Unrelated,
-    /// Git could not answer, so nothing is proven.
+    /// The checkout could not answer, so nothing is proven.
     Unknown(String),
 }
 
@@ -25,45 +26,35 @@ pub(crate) struct Checkout<'a> {
 impl<'a> Checkout<'a> {
     /// Refuse a checkout that cannot prove ancestry, before any host request is spent.
     pub(crate) fn open(directory: &'a Path, base: &'a CommitSha) -> Result<Self, String> {
-        let checkout = Self { directory, base };
-        let shallow = checkout
-            .git(&["rev-parse", "--is-shallow-repository"])
+        let shallow = history::is_shallow(directory)
             .map_err(|reason| format!("{reason}; run this inside the base checkout"))?;
-        if String::from_utf8_lossy(&shallow.stdout).trim() != "false" {
+        if shallow {
             return Err(format!(
                 "{} is a shallow clone, so ancestry cannot be proven; check out with full history (fetch-depth: 0)",
                 directory.display()
             ));
         }
-        checkout
-            .git(&[
-                "cat-file",
-                "-e",
-                &format!("{}^{{commit}}", base.as_str()),
-            ])
-            .map_err(|reason| {
-                format!(
-                    "base commit {} is not available locally ({reason}); fetch it before reading history",
-                    base.as_str()
-                )
-            })?;
-        Ok(checkout)
+        match history::commit(directory, base.as_str()) {
+            Ok(Some(_)) => Ok(Self { directory, base }),
+            Ok(None) => Err(format!(
+                "base commit {} is not available locally; fetch it before reading history",
+                base.as_str()
+            )),
+            Err(reason) => Err(format!(
+                "base commit {} is not available locally ({reason}); fetch it before reading history",
+                base.as_str()
+            )),
+        }
     }
 
     /// Whether `commit` is reachable from `descendant`. Both must already be validated
-    /// object names, which is why neither can be read as an option.
+    /// object names.
     pub(crate) fn relation(&self, commit: &str, descendant: &str) -> Relation {
-        let answer = Command::new("git")
-            .current_dir(self.directory)
-            .args(["merge-base", "--is-ancestor", commit, descendant])
-            .output();
-        match answer {
-            Ok(output) => match output.status.code() {
-                Some(0) => Relation::Ancestor,
-                Some(1) => Relation::Unrelated,
-                _ => Relation::Unknown(one_line(&output.stderr)),
-            },
-            Err(error) => Relation::Unknown(format!("could not run git: {error}")),
+        let sha = |name: &str| Sha(name.to_owned());
+        match history::is_ancestor(self.directory, &sha(commit), &sha(descendant)) {
+            Ok(true) => Relation::Ancestor,
+            Ok(false) => Relation::Unrelated,
+            Err(reason) => Relation::Unknown(one_line(&reason.to_string())),
         }
     }
 
@@ -75,35 +66,64 @@ impl<'a> Checkout<'a> {
     /// Commits between a reachable `commit` and the base head: the ancestry order that
     /// picks the nearest run, whatever its timestamps say.
     pub(crate) fn distance_to_base(&self, commit: &str) -> Result<u64, String> {
-        let range = format!("{commit}..{}", self.base.as_str());
-        let output = self.git(&["rev-list", "--count", &range])?;
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .map_err(|error| format!("git rev-list answered no count: {error}"))
+        let between = history::log(
+            self.directory,
+            Some(&Sha(commit.to_owned())),
+            &Sha(self.base.as_str().to_owned()),
+            false,
+        )
+        .map_err(|reason| one_line(&reason.to_string()))?;
+        Ok(between.len() as u64)
     }
 
-    fn git(&self, args: &[&str]) -> Result<Output, String> {
-        let output = Command::new("git")
-            .current_dir(self.directory)
-            .args(args)
-            .output()
-            .map_err(|error| format!("could not run git: {error}"))?;
-        if output.status.success() {
-            Ok(output)
-        } else {
-            Err(format!(
-                "git {} failed: {}",
-                args.join(" "),
-                one_line(&output.stderr)
-            ))
+    /// Whether `commits`, oldest first, are each an ancestor of the next, read in one walk
+    /// of the history between the first and the last rather than one question a pair: the
+    /// first commit out of order, or why the checkout could not say.
+    pub(crate) fn in_order(&self, commits: &[String]) -> Result<(), String> {
+        let (Some(first), Some(last)) = (commits.first(), commits.last()) else {
+            return Ok(());
+        };
+        let listed = history::log(
+            self.directory,
+            Some(&Sha(first.clone())),
+            &Sha(last.clone()),
+            false,
+        )
+        .map_err(|reason| one_line(&reason.to_string()))?;
+        let parents: HashMap<&str, Vec<&str>> = listed
+            .iter()
+            .map(|commit| {
+                let parents = commit.parents.iter().map(|p| p.0.as_str()).collect();
+                (commit.id.0.as_str(), parents)
+            })
+            .collect();
+        for pair in commits.windows(2) {
+            if !reaches(&parents, &pair[1], &pair[0]) {
+                return Err(pair[0].clone());
+            }
         }
+        Ok(())
     }
 }
 
-fn one_line(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Whether `ancestor` is `from` or reachable from it through `parents`, which hold every
+/// commit after the oldest one asked about; the walk stops at a commit it does not hold.
+fn reaches(parents: &HashMap<&str, Vec<&str>>, from: &str, ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut next = vec![from];
+    while let Some(commit) = next.pop() {
+        if commit == ancestor {
+            return true;
+        }
+        if seen.insert(commit)
+            && let Some(above) = parents.get(commit)
+        {
+            next.extend(above.iter().copied());
+        }
+    }
+    false
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

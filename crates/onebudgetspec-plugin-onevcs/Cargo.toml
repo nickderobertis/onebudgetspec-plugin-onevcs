@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Deliver onebudgetspec reports and read saved base-branch budget history through onevcs"
+description = "Deliver onebudgetspec reports, read saved base-branch budget history, and answer onebudgetspec's history provider protocol, all through onevcs"
 readme = "../../README.md"
 include = ["src/**", "Cargo.toml", "CHANGELOG.md", "../../README.md", "../../LICENSE"]
 
@@ -12,14 +12,19 @@ include = ["src/**", "Cargo.toml", "CHANGELOG.md", "../../README.md", "../../LIC
 name = "onebudgetspec-plugin-onevcs"
 path = "src/main.rs"
 
+[[bin]]
+name = "onebudgetspec-provider"
+path = "src/bin/provider.rs"
+
 # Dependencies whose types or trait impls appear in this crate's public API are declared
 # here, not inherited from the workspace: adopting a new version then changes this
 # directory, so its commit's conventional type decides the release (feat!/fix! for a
 # breaking adoption). Shared requirements are kept in step by repo-checks.
 [dependencies]
-onebudgetspec-core = "0.2.1"
-onevcs = "0.61.1"
+onebudgetspec-core = "0.3.3"
+onevcs = "0.77.0"
 serde = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

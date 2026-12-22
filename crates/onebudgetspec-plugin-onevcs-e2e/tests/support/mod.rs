@@ -19,6 +19,12 @@ pub const ARTIFACT: &str = "budget-results";
 pub const CHANGE: &str = "https://github.com/owner/repo/pull/1";
 pub const KEY: &str = "budget-report";
 pub const ROLLING_FILE: &str = "rolling-history.json";
+pub const PACK_FILE: &str = "budget-history.json";
+pub const HISTORY_ARTIFACT: &str = "budget-history";
+/// The one listing of the compact artifact the `history` verb asks before its rolling
+/// lookup, which its rolling bound does not count.
+pub const COMPACT_LISTING: u64 = 1;
+const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
 
 pub fn plugin() -> PathBuf {
     std::env::var_os("PLUGIN_BIN")
@@ -160,6 +166,21 @@ impl Host {
             .iter()
             .map(|r| r["path"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// The `history` verb's rolling lookup: every request after its one listing of the
+    /// compact artifact, which, where the verb reached the host, came first and only once.
+    pub fn rolling_paths(&self) -> Vec<String> {
+        let mut paths = self.paths();
+        let compact = |path: &String| path.starts_with(COMPACT_LISTING_PATH);
+        assert!(
+            paths.iter().skip(1).all(|path| !compact(path)),
+            "the compact listing is asked once, first: {paths:?}"
+        );
+        if paths.first().is_some_and(compact) {
+            paths.remove(0);
+        }
+        paths
     }
 
     /// The body as GitHub holds it, marker included, for the comment on that index.
@@ -427,6 +448,16 @@ pub fn budget_run(
     value: impl Fn(usize) -> f64,
 ) -> BudgetRun {
     let threshold = 100.0;
+    // Each run measures at its own time, as runs do: equal times would be one replay.
+    let at = |second: u64| {
+        let second = run_id * 10 + second;
+        format!(
+            "2026-11-01T{:02}:{:02}:{:02}Z",
+            second / 3600 % 24,
+            second / 60 % 60,
+            second % 60
+        )
+    };
     let (catalog, results): (Vec<_>, Vec<_>) = (0..rows)
         .map(|row| {
             let id = format!("budget-{row:03}");
@@ -445,7 +476,7 @@ pub fn budget_run(
                     "direction": "max", "threshold": threshold, "verdict": verdict,
                     "actual": actual, "headroom": headroom, "headroom_percent": percent,
                     "detail": null, "error": null,
-                    "started_at": "2026-11-01T00:00:00Z", "ended_at": "2026-11-01T00:00:01Z",
+                    "started_at": at(0), "ended_at": at(1),
                     "host": {"load1": null, "cpus": 1, "mem_available_mib": null, "conditions": {}},
                 }),
             )
@@ -455,7 +486,7 @@ pub fn budget_run(
         "schema_version": 1, "repository": REPOSITORY, "head_sha": head, "base_ref": BASE_REF,
         "run_id": run_id.to_string(),
         "run_url": format!("https://github.com/owner/repo/actions/runs/{run_id}"),
-        "attempt": attempt, "completed_at": "2026-11-01T00:00:02Z",
+        "attempt": attempt, "completed_at": at(2),
         "catalog": catalog,
         "results": {"schema_version": 1, "results": results},
         "unavailable": [],

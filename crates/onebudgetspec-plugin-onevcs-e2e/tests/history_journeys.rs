@@ -5,8 +5,8 @@ mod support;
 use onebudgetspec_core::comparison::{BudgetRun, ComparisonInput, RollingHistory};
 use serde_json::json;
 use support::{
-    ARTIFACT, HistoryAnswer, Host, ROLLING_FILE, Repository, archive, assert_conforms, budget_run,
-    carried_forward, rolling, rolling_archive,
+    ARTIFACT, COMPACT_LISTING, HistoryAnswer, Host, ROLLING_FILE, Repository, archive,
+    assert_conforms, budget_run, carried_forward, rolling, rolling_archive,
 };
 
 /// A base-branch job as the action runs it: read, carry forward, then upload unless the
@@ -106,7 +106,7 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     assert_eq!(answer.report["status"], "available");
     assert_eq!(answer.report["selected"]["head_sha"], newest.as_str());
     assert_eq!(answer.report["selected"]["entries"], 20);
-    let requests = host.paths();
+    let requests = host.rolling_paths();
     assert_eq!(
         requests.len(),
         3,
@@ -131,7 +131,7 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     host.update(|state| state["head"] = json!(pull_head));
     let reported = host.report(&ComparisonInput {
         schema_version: 1,
-        current: budget_run(&pull_head, 900, 1, 100, |row| 40.0 + row as f64 / 10.0),
+        current: budget_run(&pull_head, 900, 1, 100, |row| 90.0 + row as f64 / 20.0),
         baseline: parsed.runs,
     });
     assert_eq!(reported.code, Some(0), "{}", reported.report);
@@ -139,16 +139,28 @@ fn twenty_commits_of_100_rows_conform_and_feed_real_core_comparison() {
     let rows = reported.report["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 100);
     assert!(rows.iter().all(|row| row["baseline_n"] == 20));
-    assert!(rows.iter().all(|row| row["flag"] == true));
+    assert!(rows.iter().all(|row| row["flag"] == true), "{}", rows[0]);
+    // Every one of the twenty entries is a baseline commit, and none is left out.
     let diagnostics = reported.report["diagnostics"].as_array().unwrap();
-    assert_eq!(diagnostics.len(), 20, "{diagnostics:?}");
     assert!(
-        diagnostics
+        diagnostics[0]
+            .as_str()
+            .unwrap()
+            .starts_with("baseline: 20 base commits"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
             .iter()
-            .all(|d| d.as_str().unwrap().starts_with("baseline provenance"))
+            .any(|d| d.as_str().unwrap().contains("left out")),
+        "{diagnostics:?}"
     );
     let body = host.comment_body(0);
-    assert!(body.contains("| budgets.yaml / budget-000 (ms) | within | 40.000"));
+    assert!(
+        body.contains("| **budget-000** | 90.0 ms<br>+300.0% (+11.4 SD) vs last 20 commits"),
+        "{body}"
+    );
+    assert!(body.contains("| Outside expected range |"), "{body}");
     assert!(
         !body.contains("provisional"),
         "twenty samples are not provisional"
@@ -171,7 +183,7 @@ fn a_failed_upload_leaves_the_prior_artifact_and_discloses_the_lost_entry() {
     let answer = answer_after(&host, &repository, &after);
     assert_eq!(answer.code, Some(0), "{}", answer.stderr);
     assert_eq!(answer.heads(), [first.clone(), second.clone()]);
-    assert_eq!(host.paths().len(), 4, "{:?}", host.paths());
+    assert_eq!(host.rolling_paths().len(), 4, "{:?}", host.rolling_paths());
     assert!(
         answer
             .reason_for("skipped", &failed)
@@ -190,7 +202,7 @@ fn a_failed_upload_leaves_the_prior_artifact_and_discloses_the_lost_entry() {
     assert_eq!(answer.heads(), [first, second, after]);
     assert_eq!(answer.disclosed("lost"), [failed]);
     assert_eq!(answer.disclosed("skipped"), Vec::<String>::new());
-    assert_eq!(host.paths().len(), 3);
+    assert_eq!(host.rolling_paths().len(), 3);
 }
 
 #[test]
@@ -239,13 +251,13 @@ fn concurrent_pushes_pick_by_ancestry_never_merge_and_exclude_divergent_runs() {
     );
     assert!(
         !host
-            .paths()
+            .rolling_paths()
             .iter()
             .any(|path| path.contains(&format!("/runs/{forked_run}/"))),
         "a divergent run's artifacts are never read: {:?}",
-        host.paths()
+        host.rolling_paths()
     );
-    assert_eq!(host.paths().len(), 3);
+    assert_eq!(host.rolling_paths().len(), 3);
 
     // Read from the divergent line itself, the other lineage is what is unrelated.
     let answer = answer_after(&host, &repository, &forked);
@@ -363,7 +375,7 @@ fn wrong_branch_workflow_event_and_incomplete_runs_are_never_read() {
     assert_eq!(answer.code, Some(0), "{}", answer.stderr);
     assert_eq!(answer.report["selected"]["run_id"], good.to_string());
     assert_eq!(answer.heads(), [head]);
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert!(
         !paths.iter().any(|path| path.contains("/runs/70")),
         "{paths:?}"
@@ -386,7 +398,7 @@ fn wrong_branch_workflow_event_and_incomplete_runs_are_never_read() {
         answer.stderr
     );
     assert_eq!(answer.report["status"], "unavailable");
-    assert_eq!(host.paths().len(), 1);
+    assert_eq!(host.rolling_paths().len(), 1);
 }
 
 /// Every embedded commit and identity is checked; a bad newest file falls back to the
@@ -469,7 +481,12 @@ fn invalid_or_unrelated_files_are_refused_whole_and_nothing_unrelated_reaches_co
         let reason = answer.reason_for("skipped", &head);
         assert!(reason.contains(why), "{name}: {reason}");
         assert_eq!(answer.disclosed("lost"), vec![head.clone()], "{name}");
-        assert_eq!(host.paths().len(), 5, "{name}: {:?}", host.paths());
+        assert_eq!(
+            host.rolling_paths().len(),
+            5,
+            "{name}: {:?}",
+            host.rolling_paths()
+        );
     }
 
     // The same file, unaltered, is the control: it is accepted, so each refusal above is
@@ -512,7 +529,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 
     // An artifact far too large is refused before it is downloaded.
     host.update(|state| state["artifacts"][run.to_string()] = json!([]));
@@ -523,7 +540,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 
     // Another artifact name is not this history.
     host.update(|state| state["artifacts"][run.to_string()] = json!([]));
@@ -560,8 +577,12 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
     let base = heads.last().unwrap().clone();
     let answer = answer_after(&host, &repository, &base);
     assert_eq!(answer.code, Some(1));
-    assert_eq!(host.paths().len(), 5, "{:?}", host.paths());
-    let downloads = host.paths().iter().filter(|p| p.ends_with("/zip")).count();
+    assert_eq!(host.rolling_paths().len(), 5, "{:?}", host.rolling_paths());
+    let downloads = host
+        .rolling_paths()
+        .iter()
+        .filter(|p| p.ends_with("/zip"))
+        .count();
     assert_eq!(downloads, 2);
     assert!(
         answer
@@ -611,7 +632,7 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("set GH_TOKEN or GITHUB_TOKEN"));
     assert_eq!(
-        host.paths().len(),
+        host.rolling_paths().len(),
         0,
         "no request is made without a credential"
     );
@@ -653,7 +674,7 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
         "{}",
         answer.stderr
     );
-    assert_eq!(host.paths().len(), 0);
+    assert_eq!(host.rolling_paths().len(), 0);
 
     // A shallow clone cannot prove ancestry, however good the file.
     let shallow = tempfile::tempdir().unwrap();
@@ -784,7 +805,7 @@ fn listing_failures_git_failures_and_output_failures_are_diagnostic() {
         assert_eq!(usage.status.code(), Some(1), "{usage:?}");
         assert!(String::from_utf8_lossy(&usage.stderr).contains("bare branch name"));
     }
-    assert_eq!(host.paths().len(), 0);
+    assert_eq!(host.rolling_paths().len(), 0);
 }
 
 #[test]
@@ -833,7 +854,7 @@ fn the_request_bound_also_stops_a_download_and_listing_failures_are_counted() {
         "{}",
         answer.stderr
     );
-    assert_eq!(host.paths().len(), 5, "{:?}", host.paths());
+    assert_eq!(host.rolling_paths().len(), 5, "{:?}", host.rolling_paths());
     assert!(
         answer
             .reason_for("skipped", &good)
@@ -853,7 +874,7 @@ fn the_request_bound_also_stops_a_download_and_listing_failures_are_counted() {
         "{}",
         answer.report
     );
-    assert_eq!(host.paths().len(), 2);
+    assert_eq!(host.rolling_paths().len(), 2);
 }
 
 #[test]
@@ -895,7 +916,8 @@ fn an_output_that_cannot_be_written_leaves_no_file_and_says_so() {
     );
     assert_eq!(answer.report["status"], "unavailable");
     assert_eq!(
-        answer.report["cost"]["rest_requests"], 3,
+        answer.report["cost"]["rest_requests"],
+        COMPACT_LISTING + 3,
         "the read's cost is still reported"
     );
     assert!(!path.exists());
@@ -929,7 +951,7 @@ fn the_fallback_uses_exactly_one_file_the_first_valid_one() {
         vec![chosen.clone()],
         "only the chosen file's content"
     );
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert_eq!(
         paths.iter().filter(|p| p.ends_with("/zip")).count(),
         1,
@@ -995,7 +1017,7 @@ fn a_paginated_listing_can_pass_the_limit_and_then_nothing_further_starts() {
     assert!(answer.reason_for("skipped", &older).contains("not read"));
 
     // One listing plus six pages: over five, by the single call the check cannot enter.
-    let paths = host.paths();
+    let paths = host.rolling_paths();
     assert_eq!(paths.len(), 7, "{paths:?}");
     assert!(
         !paths.iter().any(|path| path.ends_with("/zip")),
@@ -1008,7 +1030,7 @@ fn a_paginated_listing_can_pass_the_limit_and_then_nothing_further_starts() {
         "{paths:?}"
     );
     // That listing succeeded, so its cost is whole.
-    assert_eq!(answer.report["cost"]["rest_requests"], 7);
+    assert_eq!(answer.report["cost"]["rest_requests"], COMPACT_LISTING + 7);
 }
 
 /// The other documented limit: a failed query reports no cost, so a failure on a later page
@@ -1035,14 +1057,15 @@ fn a_later_page_failure_undercounts_only_by_the_documented_pages() {
 
     // The host saw the run listing and three artifact pages; the report holds the run
     // listing and one request for the failed artifact listing.
-    assert_eq!(host.paths().len(), 4, "{:?}", host.paths());
+    assert_eq!(host.rolling_paths().len(), 4, "{:?}", host.rolling_paths());
     assert_eq!(
-        answer.report["cost"]["rest_requests"], 2,
+        answer.report["cost"]["rest_requests"],
+        COMPACT_LISTING + 2,
         "{}",
         answer.report
     );
     assert_eq!(
-        answer.report["cost"]["requests"].as_array().unwrap().len(),
-        2
+        answer.report["cost"]["requests"].as_array().unwrap().len() as u64,
+        COMPACT_LISTING + 2
     );
 }

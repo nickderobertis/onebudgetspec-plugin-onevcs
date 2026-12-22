@@ -73,7 +73,7 @@ fn create_update_identical_retry_keep_one_comment_and_visible_adverse_history() 
     assert!(first.delivered(), "{}", first.diagnostics());
     let created = host.comment_body(0);
     assert!(created.contains("## Budget report"), "{created}");
-    assert!(created.contains("| budgets.yaml / budget-000 (ms) | within | 50.000"));
+    assert!(created.contains("| **budget-000** | 50.0 ms"), "{created}");
     // The current head's flag is the report's own row; only earlier heads are collapsed.
     assert_eq!(earlier_section(&created), None, "{created}");
     assert!(!created.contains("adverse flag(s)"), "{created}");
@@ -125,7 +125,11 @@ fn create_update_identical_retry_keep_one_comment_and_visible_adverse_history() 
     assert_eq!(failing.code, Some(1), "{}", failing.report);
     assert!(failing.delivered(), "{}", failing.diagnostics());
     let after_failure = host.comment_body(0);
-    assert!(after_failure.contains("| budgets.yaml / budget-000 (ms) | over | 200.000"));
+    assert!(
+        after_failure.contains("| **budget-000** | 200 ms")
+            && after_failure.contains("| Over limit"),
+        "{after_failure}"
+    );
     assert!(after_failure.contains("Flags on earlier heads (1)"));
     assert_eq!(flags_of(&after_failure, HEAD_A), first_flags);
     assert_eq!(flags_of(&after_failure, HEAD_B), "");
@@ -173,7 +177,6 @@ fn heads_that_carry_no_flags_post_no_earlier_heads_section() {
         assert!(reported.delivered(), "{}", reported.diagnostics());
         let body = host.comment_body(0);
         assert!(!body.contains("Flags on earlier heads"), "{body}");
-        assert!(!body.contains("<details>"), "{body}");
         assert!(!body.contains("adverse flag(s)"), "{body}");
         assert_eq!(
             history_of(&body)["entries"].as_array().unwrap().len(),
