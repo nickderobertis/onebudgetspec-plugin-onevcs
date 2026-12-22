@@ -34,7 +34,7 @@ use serde::Serialize;
 use crate::ancestry::{Checkout, Relation};
 
 /// The rolling file's name at the root of the artifact the base job uploads.
-pub const ROLLING_HISTORY_FILE: &str = "rolling-history.json";
+pub const ROLLING_HISTORY_FILE: &str = onebudgetspec_core::history::ROLLING_FILE;
 
 /// The one listing page this reads; older runs are never walked.
 const LISTED_RUNS: u32 = 20;
@@ -85,8 +85,34 @@ pub struct SelectedArtifact {
     pub artifact_id: String,
     /// How many base commits the file holds.
     pub entries: usize,
-    /// The file read: [`PACK_FILE`] or [`ROLLING_HISTORY_FILE`].
-    pub file: String,
+    /// The file read.
+    pub file: SavedFile,
+}
+
+/// Which saved file a history was read from, written as its file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedFile {
+    /// The compact file, [`PACK_FILE`].
+    Compact,
+    /// The 20-commit file, [`ROLLING_HISTORY_FILE`].
+    Rolling,
+}
+
+impl SavedFile {
+    /// Its file name, as core names it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Compact => PACK_FILE,
+            Self::Rolling => ROLLING_HISTORY_FILE,
+        }
+    }
+}
+
+impl Serialize for SavedFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 /// The file a read found, as it was saved.
@@ -429,7 +455,7 @@ impl Spent {
             attempt: u64::from(newest.run.attempt),
             artifact_id: artifact.id.clone(),
             entries: pack.len(),
-            file: PACK_FILE.to_owned(),
+            file: SavedFile::Compact,
         };
         Ok((
             SavedHistory::Compact {
@@ -533,7 +559,7 @@ impl Spent {
             attempt: run.run_attempt,
             artifact_id: artifact.id,
             entries: history.runs.len(),
-            file: ROLLING_HISTORY_FILE.to_owned(),
+            file: SavedFile::Rolling,
         };
         Ok((history, selected))
     }

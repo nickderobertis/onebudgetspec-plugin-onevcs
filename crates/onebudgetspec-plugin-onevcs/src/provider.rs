@@ -98,6 +98,8 @@ impl Provider for OnevcsProvider {
         let repo = slug(repository)?;
         let artifact_id = artifact_id(key, repository)?;
         let what = format!("entry {key} of {repository}");
+        // Untested: only a system temporary directory that cannot be written fails here, and
+        // no journey can arrange that without `gh` failing first; the reason names it.
         let scratch = tempfile::tempdir().map_err(|error| {
             ProviderError::new(format!("{what}: no scratch directory: {error}"))
         })?;
@@ -203,6 +205,9 @@ fn cost(sent: &QueryCost, charged: u32) -> Cost {
     Cost::new(sent.rest_requests, charged.min(sent.rest_requests)).unwrap_or_default()
 }
 
+/// A host's time as onebudgetspec holds one. Its failure is untested: onevcs has already
+/// read the same text as RFC 3339, so only a time chrono cannot hold reaches it, and
+/// standing one in would need a host answer onevcs refuses first.
 fn time(timestamp: &Timestamp) -> Result<DateTime<Utc>, ProviderError> {
     DateTime::parse_from_rfc3339(timestamp.as_str())
         .map(|time| time.with_timezone(&Utc))
@@ -318,7 +323,11 @@ fn plain(name: &str) -> bool {
             .any(|letter| matches!(letter, '/' | '\\' | ':') || letter.is_control())
 }
 
-/// One request of the provider protocol, as onebudgetspec sends it.
+// llmlint: ignore-block[invalid_states_unrepresentable] These are the provider protocol's own members as onebudgetspec writes them, strings it names repositories, branches, keys, commits and paths with; each is checked where it is used (a repository and key as onevcs's types, a commit as a `CommitSha`), and refused naming it.
+/// One request of the provider protocol, as onebudgetspec sends it. Core declares the
+/// protocol and keeps its own request and answer types private, so these mirror them; the
+/// provider journeys hold them together, as the released core CLI refuses any answer its
+/// own types do not read.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -349,6 +358,8 @@ enum Request {
         directory: Option<String>,
     },
 }
+
+// llmlint: ignore-end[invalid_states_unrepresentable]
 
 /// A cost as the protocol writes one.
 #[derive(Serialize)]

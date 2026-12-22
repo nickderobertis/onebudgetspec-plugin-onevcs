@@ -1,6 +1,7 @@
 //! `onebudgetspec-provider`: onebudgetspec's history provider over onevcs. One JSON request
 //! of the provider protocol on stdin, one JSON answer on stdout; a request it cannot answer
 //! exits 1 with the reason as one line on stderr.
+// llmlint: ignore-file[new_command_or_client_gets_its_own_project] The provider must be installed by the plugin's own `cargo install`, which installs one package's binaries together, so it is a second `[[bin]]` of this crate; its journeys sit in the e2e project beside the plugin's, which builds both.
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
@@ -47,6 +48,9 @@ GitHub is reached through onevcs, authenticated by GH_TOKEN or GITHUB_TOKEN; a c
 is read through onevcs too. Exit 1 with the reason on stderr when it cannot answer.
 ";
 
+/// Exit 1 with `reason` as the one line on stderr. A failure to read the request or write
+/// the answer reaches here untested: it needs a pipe closed under a running process, which
+/// no journey can arrange deterministically; each names the error it met.
 fn fail(reason: &str) -> ExitCode {
     // Reporting is best-effort when the diagnostic stream itself is broken.
     let _ = writeln!(io::stderr().lock(), "onebudgetspec-provider: {reason}");

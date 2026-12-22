@@ -16,23 +16,17 @@ pub(crate) fn workspace(directory: &Path) -> Result<Workspace, String> {
         .ok_or_else(|| format!("{} has no commit checked out", directory.display()))?;
     let facts = history::commit_facts(directory, head.parents.first(), &head.id, true)
         .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?;
-    let url = facts
+    let repository = facts
         .iter()
         .find(|commit| commit.sha.as_str() == head.id.0)
-        .and_then(|commit| commit.url.clone())
+        .and_then(|commit| repository_of(commit.url.as_deref()?))
         .ok_or_else(|| {
             format!(
                 "{}'s origin names no repository onevcs knows a host for; set `repositories` in onebudgetspec.yaml",
                 directory.display()
             )
         })?;
-    let repository = repository_of(&url).ok_or_else(|| {
-        format!(
-            "{}'s origin names no repository onevcs knows a host for ({url})",
-            directory.display()
-        )
-    })?;
-    let checked_out = crate::checkout::checked_out(directory)
+    let checked_out = checked_out(directory)
         .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?;
     Ok(Workspace::new(
         format!("{}/{repository}", crate::provider::HOST),

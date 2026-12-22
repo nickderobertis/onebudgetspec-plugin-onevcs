@@ -36,13 +36,12 @@ impl<'a> Checkout<'a> {
         }
         match history::commit(directory, base.as_str()) {
             Ok(Some(_)) => Ok(Self { directory, base }),
-            Ok(None) => Err(format!(
-                "base commit {} is not available locally; fetch it before reading history",
-                base.as_str()
-            )),
-            Err(reason) => Err(format!(
-                "base commit {} is not available locally ({reason}); fetch it before reading history",
-                base.as_str()
+            unread => Err(format!(
+                "base commit {} is not available locally{}; fetch it before reading history",
+                base.as_str(),
+                unread
+                    .err()
+                    .map_or_else(String::new, |reason| format!(" ({reason})"))
             )),
         }
     }
