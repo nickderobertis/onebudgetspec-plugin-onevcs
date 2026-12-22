@@ -11,8 +11,8 @@ use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
 use support::{
-    HISTORY_ARTIFACT, Host, PACK_FILE, ROLLING_FILE, Saved, archive, assert_conforms, budget_run,
-    core_cli, recorded, rolling, run_time,
+    HISTORY_ARTIFACT, Host, PACK_FILE, ROLLING_FILE, Repository, Saved, archive, assert_conforms,
+    budget_run, core_cli, recorded, rolling, run_time,
 };
 
 const RESULTS_ARTIFACT: &str = "budget-results";
@@ -165,8 +165,18 @@ impl Asked {
 }
 
 fn ask(host: &Host, args: &[&str]) -> Asked {
+    ask_in(host, host.root.path(), args)
+}
+
+/// [`ask`], run in `directory`.
+fn ask_in(host: &Host, directory: &std::path::Path, args: &[&str]) -> Asked {
     host.clear_requests();
-    let output = host.through_gh(core_cli()).args(args).output().unwrap();
+    let output = host
+        .through_gh(core_cli())
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap();
     Asked {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -311,8 +321,10 @@ fn every_saved_form_ranks_in_one_list_and_a_filled_cache_asks_nothing() {
         save_run_only(&host, &runs, index);
     }
     save_recorded(&host);
+    // onebudgetspec names a repository with its host, as a checkout's origin does.
+    let qualified = "github.com/acme/compact";
 
-    let asked = list(&host, &[compact.slug, runs.slug, RECORDED]);
+    let asked = list(&host, &[qualified, runs.slug, RECORDED]);
     let answer = asked.json();
     assert_conforms("history-list", &answer);
 
@@ -347,7 +359,7 @@ fn every_saved_form_ranks_in_one_list_and_a_filled_cache_asks_nothing() {
             unit(&answer, slug)["limited"].clone(),
         )
     };
-    assert_eq!(held(compact.slug), (json!(30), json!(false)));
+    assert_eq!(held(qualified), (json!(30), json!(false)));
     assert_eq!(held(runs.slug), (json!(1), json!(false)));
     assert_eq!(held(RECORDED), (json!(20), json!(true)));
 
@@ -355,10 +367,10 @@ fn every_saved_form_ranks_in_one_list_and_a_filled_cache_asks_nothing() {
     let rows = answer["rows"].as_array().unwrap();
     assert_eq!(
         (rows[0]["unit"].clone(), rows[0]["id"].clone()),
-        (json!(compact.slug), json!("budget-000"))
+        (json!(qualified), json!("budget-000"))
     );
     assert_eq!(rows[0]["state"], "worse", "{}", rows[0]);
-    assert_eq!(row(&answer, compact.slug, "budget-001")["state"], "normal");
+    assert_eq!(row(&answer, qualified, "budget-001")["state"], "normal");
     // The newest run's own file: its budget-000 measured 9.8.
     assert_eq!(row(&answer, runs.slug, "budget-000")["current"], 9.8);
     assert!(
@@ -367,7 +379,7 @@ fn every_saved_form_ranks_in_one_list_and_a_filled_cache_asks_nothing() {
     );
 
     // Everything is held now: the same question asks the stand-in nothing.
-    let again = list(&host, &[compact.slug, runs.slug, RECORDED]);
+    let again = list(&host, &[qualified, runs.slug, RECORDED]);
     assert_eq!(again.requests, Vec::<String>::new());
     assert_eq!(again.json()["rows"], answer["rows"]);
 }
@@ -723,4 +735,145 @@ fn a_twenty_commit_repository_is_judged_over_its_newest_file_alone() {
             .collect::<Vec<_>>()
     };
     assert_eq!(judged(&after.json()), judged(&answer));
+}
+
+/// A real checkout whose origin is `slug` on GitHub, with one commit on `main`.
+fn checkout_of(slug: &str) -> Repository {
+    let repository = Repository::new();
+    let origin = format!("https://github.com/{slug}.git");
+    repository.git(&["remote", "add", "origin", &origin]);
+    repository
+}
+
+/// The settings that keep `repository`'s measurements in `folder` on this host.
+fn folder_settings(repository: &str, folder: &std::path::Path) -> String {
+    format!(
+        "repositories:\n  - repository: {repository}\n    measurements: {{from: folder, path: {}}}\n",
+        folder.display()
+    )
+}
+
+#[test]
+#[ignore = "needs onevcs's read of a checkout's branch and cleanliness (manager ruling a30)"]
+fn the_provider_answers_for_the_checkout_it_is_asked_from() {
+    let host = Host::new(&"0".repeat(40));
+    let base = Base::new("acme/checkout", 30, 6, 99);
+    host.add_repository(base.slug, 130);
+    base.save_pack(&host, 5, &base.packs()[5]);
+    let checkout = checkout_of(base.slug);
+    let head = checkout.commit();
+
+    // No configuration file: the repository is the one the checkout's origin names.
+    let mut args = vec!["history", "list", "--json"];
+    args.extend(WINDOW);
+    let asked = ask_in(&host, checkout.path(), &args);
+    assert_eq!(asked.code, Some(0), "{}", asked.stderr);
+    let answer = asked.json();
+    assert_eq!(answer["units"][0]["unit"], "github.com/acme/checkout");
+    assert_eq!(answer["units"][0]["runs"], 6);
+    assert_eq!(
+        asked.requests,
+        [
+            format!("200 {}", listing(base.slug, HISTORY_ARTIFACT)),
+            download(base.slug, pack_id(base.run_id(5))),
+        ]
+    );
+
+    // `check --record` appends a run holding the checkout's repository, commit and branch.
+    let folder = host.root.path().join("measurements");
+    std::fs::write(
+        checkout.path().join("onebudgetspec.yaml"),
+        folder_settings("github.com/acme/checkout", &folder),
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.path().join("measure.sh"),
+        "printf '{\"value\": 7}' > \"$ONEBUDGETSPEC_RESULT\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.path().join("budgets.yaml"),
+        "schema_version: 1\nbudgets:\n  - id: answer\n    measure: reported\n    command: [sh, measure.sh]\n    unit: count\n    direction: max\n    threshold: 10\n",
+    )
+    .unwrap();
+    checkout.git(&["add", "-A"]);
+    checkout.git(&["commit", "--quiet", "-m", "measure"]);
+    let measured = checkout.git(&["rev-parse", "HEAD"]);
+    assert_ne!(measured, head);
+    let recorded = ask_in(&host, checkout.path(), &["check", "--record"]);
+    assert_eq!(
+        recorded.code,
+        Some(0),
+        "{}{}",
+        recorded.stdout,
+        recorded.stderr
+    );
+    assert_eq!(recorded.requests, Vec::<String>::new());
+    let saved: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
+    assert_eq!(saved.len(), 1);
+    let run: Value =
+        serde_json::from_slice(&std::fs::read(saved[0].as_ref().unwrap().path()).unwrap()).unwrap();
+    assert_eq!(run["repository"], "github.com/acme/checkout");
+    assert_eq!(run["head_sha"], measured.as_str());
+    assert_eq!(run["base_ref"], "main");
+
+    // Uncommitted changes refuse it before anything is measured or appended.
+    std::fs::write(checkout.path().join("scratch.txt"), "draft").unwrap();
+    let refused = ask_in(&host, checkout.path(), &["check", "--record"]);
+    assert_ne!(refused.code, Some(0));
+    assert!(refused.stderr.contains("uncommitted"), "{}", refused.stderr);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
+fn a_folder_history_names_dates_and_links_its_commits_from_the_checkout() {
+    let host = Host::new(&"0".repeat(40));
+    let checkout = checkout_of("acme/folder");
+    let folder = host.root.path().join("measurements");
+    std::fs::create_dir(&folder).unwrap();
+    let heads: Vec<String> = (0..6).map(|_| checkout.commit()).collect();
+    for (index, head) in heads.iter().enumerate() {
+        let run_id = 9000 + index as u64;
+        let mut run = budget_run(head, run_id, 1, 1, |_| 30.0 + index as f64 % 2.0);
+        run.repository = "github.com/acme/folder".into();
+        let bytes = serde_json::to_vec(&MeasuredRun::new(run)).unwrap();
+        std::fs::write(folder.join(format!("{run_id}-{head}.json")), bytes).unwrap();
+    }
+    std::fs::write(
+        checkout.path().join("onebudgetspec.yaml"),
+        folder_settings("github.com/acme/folder", &folder),
+    )
+    .unwrap();
+
+    let mut args = vec![
+        "history",
+        "budget",
+        "--unit",
+        "github.com/acme/folder",
+        "--json",
+    ];
+    args.extend(WINDOW);
+    args.push("budget-000");
+    let asked = ask_in(&host, checkout.path(), &args);
+    assert_eq!(asked.code, Some(0), "{}", asked.stderr);
+    assert_eq!(
+        asked.requests,
+        Vec::<String>::new(),
+        "no request to the host"
+    );
+    let answer = asked.json();
+    assert_conforms("history-budget", &answer);
+    let points = answer["points"].as_array().unwrap();
+    assert_eq!(points.len(), 6);
+    for (point, (index, head)) in points.iter().zip(heads.iter().enumerate()) {
+        let commit = &point["commit"];
+        assert_eq!(commit["sha"], head.as_str());
+        assert_eq!(commit["summary"], format!("commit {}", index + 1));
+        assert_eq!(commit["author"], "fixture");
+        assert!(commit["committed_at"].as_str().is_some(), "{commit}");
+        assert_eq!(
+            commit["url"],
+            format!("https://github.com/acme/folder/commit/{head}")
+        );
+    }
 }

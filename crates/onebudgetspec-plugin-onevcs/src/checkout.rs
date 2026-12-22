@@ -7,8 +7,9 @@ use onevcs::host_query::{CommitSha, Timestamp};
 
 use crate::provider::{listed_commit, sha};
 
-/// The checkout of `directory`: the repository its origin names, the commit and branch it
-/// has checked out, and whether it holds uncommitted changes.
+/// The checkout of `directory`: the repository its origin names, as onebudgetspec names one
+/// (`github.com/OWNER/NAME`), the commit and branch it has checked out, and whether it
+/// holds uncommitted changes.
 pub(crate) fn workspace(directory: &Path) -> Result<Workspace, String> {
     let head = history::commit(directory, "HEAD")
         .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?
@@ -34,7 +35,7 @@ pub(crate) fn workspace(directory: &Path) -> Result<Workspace, String> {
     let checked_out = crate::checkout::checked_out(directory)
         .map_err(|reason| format!("{} cannot be read: {reason}", directory.display()))?;
     Ok(Workspace::new(
-        repository,
+        format!("{}/{repository}", crate::provider::HOST),
         head.id.0,
         checked_out.branch.ok_or_else(|| {
             format!(
@@ -77,14 +78,19 @@ pub(crate) fn commits(
         .collect()
 }
 
-/// PENDING: onevcs 0.77.0 has no public read of the branch checked out or of uncommitted
-/// changes; asked of the manager.
+/// The branch a checkout has checked out, where it has one, and whether its worktree is
+/// clean.
 struct CheckedOut {
     branch: Option<String>,
     clean: bool,
 }
 
-fn checked_out(directory: &Path) -> Result<CheckedOut, String> {
-    let _ = directory;
-    Err("PENDING".into())
+/// The one read the branch and cleanliness come from. onevcs 0.77 publishes no read of
+/// either, so this refuses, naming why, until the onevcs release that adds one (manager
+/// ruling a30): neither is read here around onevcs.
+fn checked_out(_directory: &Path) -> Result<CheckedOut, String> {
+    Err(
+        "its branch and uncommitted changes cannot be read: onevcs 0.77 publishes no read of a checkout's branch or cleanliness"
+            .into(),
+    )
 }

@@ -173,10 +173,19 @@ fn refused(what: &str) -> impl Fn(String) -> ProviderError + '_ {
     move |reason| ProviderError::new(format!("{what}: {reason}"))
 }
 
+/// The host onevcs asks repositories of, as a repository named with its host spells it.
+pub(crate) const HOST: &str = "github.com";
+
+/// A repository as onevcs asks about it: `OWNER/NAME`, or that on [`HOST`] as onebudgetspec
+/// names a repository, `github.com/OWNER/NAME`.
 fn slug(repository: &str) -> Result<RepositorySlug, ProviderError> {
-    repository.parse::<RepositorySlug>().map_err(|reason| {
+    let named = repository
+        .strip_prefix(HOST)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(repository);
+    named.parse::<RepositorySlug>().map_err(|reason| {
         ProviderError::new(format!(
-            "{repository:?} is not a repository onevcs can ask about: {reason}"
+            "{repository:?} is not a repository onevcs can ask about, OWNER/NAME or {HOST}/OWNER/NAME: {reason}"
         ))
     })
 }
