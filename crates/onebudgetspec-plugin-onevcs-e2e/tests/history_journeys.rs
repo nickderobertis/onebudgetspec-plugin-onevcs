@@ -1287,3 +1287,165 @@ fn a_compact_file_out_of_order_not_its_runs_own_or_off_the_base_is_refused_and_n
             .contains("its commit is not in the history of base head")
     );
 }
+
+#[test]
+fn compact_artifacts_that_cannot_be_used_are_disclosed_and_the_rolling_file_is_read() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let heads: Vec<String> = (0..3).map(|_| repository.commit()).collect();
+    let files = compact_files(&heads);
+    let jobs = BaseJobs::new(&host, &repository, 3);
+    jobs.finish(&heads[2], None, true);
+    let base = repository.commit();
+    fn saved(id: u64, head: &str) -> Saved<'_> {
+        Saved {
+            id,
+            name: HISTORY_ARTIFACT,
+            run: 3,
+            branch: "main",
+            head,
+            created_at: run_time(33),
+            fork: false,
+            expired: false,
+        }
+    }
+    let other_repository = {
+        let mut run = budget_run(&heads[0], 1, 1, 1, |_| 1.0);
+        run.repository = "other/repo".into();
+        let at = chrono::DateTime::parse_from_rfc3339(&run_time(5)).unwrap();
+        let commit = Commit::new(heads[0].clone(), "change 0", "Fixture", at.into());
+        let pack = pack_append(None, &[MeasuredRun::new(run)], &[commit]).unwrap();
+        serde_json::to_vec(&pack.history).unwrap()
+    };
+    let unknown = "e".repeat(40);
+
+    // Each case: what the compact listing holds, and why its file is refused, where it is
+    // disclosed; the rolling file is read every time.
+    // Its name, how the listing is set up, the disclosed head and reason where one is
+    // disclosed, and whether the file was downloaded before it was refused.
+    type Case<'a> = (
+        &'a str,
+        Box<dyn Fn() + 'a>,
+        Option<(&'a str, &'a str)>,
+        bool,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "the listing fails",
+            Box::new(|| host.update(|state| state["named_status"] = json!(500))),
+            Some(("", "could not list the budget-history artifacts")),
+            false,
+        ),
+        (
+            "a fork's, and another branch's",
+            Box::new(|| {
+                let fork = Saved {
+                    fork: true,
+                    ..saved(6001, &heads[2])
+                };
+                host.save_named(&fork, &archive(&[(PACK_FILE, &files[2])]));
+                let branch = Saved {
+                    branch: "feature",
+                    ..saved(6002, &heads[2])
+                };
+                host.save_named(&branch, &archive(&[(PACK_FILE, &files[2])]));
+            }),
+            None,
+            false,
+        ),
+        (
+            "ancestry unproven",
+            Box::new(|| {
+                host.save_named(&saved(6003, &unknown), &archive(&[(PACK_FILE, &files[2])]))
+            }),
+            Some((unknown.as_str(), "its commit's ancestry is unproven")),
+            false,
+        ),
+        (
+            "expired",
+            Box::new(|| {
+                let expired = Saved {
+                    expired: true,
+                    ..saved(6004, &heads[2])
+                };
+                host.save_named(&expired, &archive(&[(PACK_FILE, &files[2])]));
+            }),
+            Some((heads[2].as_str(), "artifact 6004 has expired")),
+            false,
+        ),
+        (
+            "oversized",
+            Box::new(|| {
+                host.save_named(&saved(6005, &heads[2]), &archive(&[(PACK_FILE, &files[2])]));
+                host.update(|state| {
+                    state["named"][HISTORY_ARTIFACT][0]["size_in_bytes"] = json!(65 << 20);
+                });
+            }),
+            Some((heads[2].as_str(), "over the 67108864 byte limit")),
+            false,
+        ),
+        (
+            "another repository's",
+            Box::new(|| {
+                host.save_named(
+                    &saved(6006, &heads[2]),
+                    &archive(&[(PACK_FILE, &other_repository)]),
+                );
+            }),
+            Some((
+                heads[2].as_str(),
+                "it names other/repo on main, not the requested owner/repo on main",
+            )),
+            true,
+        ),
+        (
+            "not a compact history",
+            Box::new(|| host.save_named(&saved(6007, &heads[2]), &archive(&[(PACK_FILE, b"{}")]))),
+            Some((heads[2].as_str(), "it is not a compact history")),
+            true,
+        ),
+    ];
+    for (name, arrange, disclosed, downloaded) in cases {
+        host.update(|state| {
+            state["named"] = json!({});
+            state.as_object_mut().unwrap().remove("named_status");
+        });
+        arrange();
+        let answer = answer_after(&host, &repository, &base);
+        assert_eq!(answer.code, Some(0), "{name}: {}", answer.stderr);
+        assert_eq!(answer.report["selected"]["file"], ROLLING_FILE, "{name}");
+        assert_eq!(answer.heads(), [heads[2].clone()], "{name}");
+        let compact: Vec<&Value> = answer.report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d["reason"].as_str().unwrap().contains(HISTORY_ARTIFACT)
+                    || d["reason"].as_str().unwrap().contains(PACK_FILE)
+            })
+            .collect();
+        match disclosed {
+            Some((head, why)) => {
+                assert_eq!(compact.len(), 1, "{name}: {}", answer.report);
+                assert_eq!(compact[0]["head_sha"], head, "{name}");
+                assert!(
+                    compact[0]["reason"].as_str().unwrap().contains(why),
+                    "{name}: {}",
+                    compact[0]
+                );
+            }
+            None => assert_eq!(compact, Vec::<&Value>::new(), "{name}"),
+        }
+        let compact_downloads = host
+            .paths()
+            .iter()
+            .filter(|path| path.contains("/artifacts/600") && path.ends_with("/zip"))
+            .count();
+        assert_eq!(
+            compact_downloads,
+            usize::from(downloaded),
+            "{name}: {:?}",
+            host.paths()
+        );
+    }
+}

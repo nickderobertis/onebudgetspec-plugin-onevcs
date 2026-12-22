@@ -877,3 +877,174 @@ fn a_folder_history_names_dates_and_links_its_commits_from_the_checkout() {
         );
     }
 }
+
+/// One request of the provider protocol piped to the built provider, as onebudgetspec sends
+/// it: the exit code, the answer or the one-line reason.
+fn provide(host: &Host, request: &Value) -> (Option<i32>, Value, String) {
+    let mut child = host
+        .through_gh(support::provider())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let answer = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (
+        output.status.code(),
+        answer,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The refusal `request` is answered with: exit 1, no answer, and one line naming why.
+fn refusal(host: &Host, request: &Value) -> String {
+    let (code, answer, stderr) = provide(host, request);
+    assert_eq!(code, Some(1), "{request}: {answer} {stderr}");
+    assert_eq!(answer, Value::Null, "{request}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("onebudgetspec-provider: "), "{stderr}");
+    stderr
+}
+
+#[test]
+fn the_protocol_answers_each_request_or_names_why_it_cannot() {
+    let host = Host::new(&"0".repeat(40));
+    let run = |args: &[&str]| {
+        host.through_gh(support::provider())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let version = run(&["--version"]);
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout),
+        format!("onebudgetspec-provider {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let help = run(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("workspace, entries, entry or commits"));
+    let unknown = run(&["--bogus"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown argument \"--bogus\""));
+
+    for request in [
+        json!("not an object"),
+        json!({"op": "publish"}),
+        json!({"op": "entries"}),
+    ] {
+        assert!(refusal(&host, &request).contains("not a provider protocol request"));
+    }
+
+    // A folder's checkout answers its commits itself: after the one held, from a time on.
+    let checkout = checkout_of("acme/protocol");
+    let heads: Vec<String> = (0..4).map(|_| checkout.commit()).collect();
+    let directory = checkout.path().to_str().unwrap();
+    let (code, answer, stderr) = provide(
+        &host,
+        &json!({"op": "commits", "repository": "github.com/acme/protocol", "base_ref": "main",
+                "after": heads[1], "since": "2000-01-01T00:00:00Z", "directory": directory}),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let listed: Vec<&str> = answer["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["sha"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [heads[3].as_str(), heads[2].as_str()]);
+    assert_eq!(answer["commits"][1]["parents"], json!([heads[1]]));
+    assert_eq!(
+        (answer["complete"].clone(), answer["cost"].clone()),
+        (json!(true), json!({"requests": 0, "charged": 0}))
+    );
+    let (_, later, _) = provide(
+        &host,
+        &json!({"op": "commits", "repository": "acme/protocol", "base_ref": "main",
+                "since": "2999-01-01T00:00:00Z", "directory": directory}),
+    );
+    assert_eq!(later["commits"], json!([]));
+    assert_eq!(
+        host.requests(),
+        Vec::<Value>::new(),
+        "a checkout asks the host nothing"
+    );
+    for (request, why) in [
+        (
+            json!({"op": "commits", "repository": "acme/protocol", "base_ref": "release",
+                   "directory": directory}),
+            "has no branch release",
+        ),
+        (
+            json!({"op": "commits", "repository": "acme/protocol", "base_ref": "main",
+                   "after": "not-a-commit", "directory": directory}),
+            "after \"not-a-commit\" is not a commit",
+        ),
+        (
+            json!({"op": "entries", "repository": "gitlab.com/acme/protocol", "artifact": "x"}),
+            "is not a repository onevcs can ask about, OWNER/NAME or github.com/OWNER/NAME",
+        ),
+        (
+            json!({"op": "entries", "repository": "acme/protocol", "artifact": "x",
+                   "after": "newest"}),
+            "\"newest\" is not an artifact of acme/protocol",
+        ),
+        (
+            json!({"op": "entry", "repository": "acme/protocol", "key": "0", "output": directory}),
+            "\"0\" is not an artifact of acme/protocol",
+        ),
+    ] {
+        assert!(refusal(&host, &request).contains(why), "{request}");
+    }
+    assert_eq!(
+        host.requests(),
+        Vec::<Value>::new(),
+        "refused before any request"
+    );
+
+    // What the host refuses is named with the request it refused.
+    host.add_repository("acme/private", 140);
+    host.repository("acme/private", |repository| {
+        repository["refuse"] = json!(true)
+    });
+    let refused = refusal(
+        &host,
+        &json!({"op": "commits", "repository": "acme/private", "base_ref": "main"}),
+    );
+    assert!(
+        refused.contains("could not list the commits of acme/private on main"),
+        "{refused}"
+    );
+    assert!(refused.contains("Bad credentials"), "{refused}");
+    let missing = refusal(
+        &host,
+        &json!({"op": "entry", "repository": "acme/protocol", "key": "77", "output": directory}),
+    );
+    assert!(
+        missing.contains("could not download entry 77 of acme/protocol"),
+        "{missing}"
+    );
+
+    // `workspace` reads the checkout through onevcs: a directory that is no checkout, one
+    // with no commit, and one whose origin names no host onevcs knows are each refused.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let workspace = |directory: &std::path::Path| {
+        refusal(&host, &json!({"op": "workspace", "directory": directory}))
+    };
+    assert!(workspace(elsewhere.path()).contains("cannot be read"));
+    let empty = Repository::new();
+    assert!(workspace(empty.path()).contains("has no commit checked out"));
+    let local = Repository::new();
+    local.commit();
+    local.git(&["remote", "add", "origin", "/srv/git/local.git"]);
+    assert!(workspace(local.path()).contains("names no repository onevcs knows a host for"));
+    // Its branch and cleanliness wait for onevcs's read of them (manager ruling a30).
+    assert!(workspace(checkout.path()).contains("onevcs 0.77 publishes no read"));
+}
