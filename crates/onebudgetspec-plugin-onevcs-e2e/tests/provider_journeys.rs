@@ -158,6 +158,17 @@ struct Asked {
 }
 
 impl Asked {
+    /// The cost line the answer owes for the requests the stand-in received: each one, and
+    /// as charged every one not answered 304.
+    fn cost(&self) -> String {
+        let charged = self
+            .requests
+            .iter()
+            .filter(|r| !r.starts_with("304 "))
+            .count();
+        format!("{} request(s), {charged} charged", self.requests.len())
+    }
+
     fn json(&self) -> Value {
         serde_json::from_str(&self.stdout)
             .unwrap_or_else(|error| panic!("{error}: {}{}", self.stdout, self.stderr))
@@ -418,11 +429,7 @@ fn a_look_costs_only_what_is_new_and_overlapping_pushes_lose_no_commit() {
         look.requests,
         [format!("304 {}", listing(base.slug, HISTORY_ARTIFACT))]
     );
-    assert!(
-        look.stdout.contains("1 request(s), 0 charged"),
-        "{}",
-        look.stdout
-    );
+    assert!(look.stdout.contains(&look.cost()), "{}", look.stdout);
 
     // One new base commit: that listing and the new file, and nothing else.
     base.save_pack(&host, 30, &packs[30]);
@@ -435,11 +442,7 @@ fn a_look_costs_only_what_is_new_and_overlapping_pushes_lose_no_commit() {
             download(base.slug, pack_id(base.run_id(30))),
         ]
     );
-    assert!(
-        look.stdout.contains("2 request(s), 2 charged"),
-        "{}",
-        look.stdout
-    );
+    assert!(look.stdout.contains(&look.cost()), "{}", look.stdout);
     assert_eq!(
         unit(&list(&host, &[base.slug]).json(), base.slug)["runs"],
         31

@@ -23,7 +23,6 @@ pub const PACK_FILE: &str = "budget-history.json";
 pub const HISTORY_ARTIFACT: &str = "budget-history";
 /// The one listing of the compact artifact the `history` verb asks before its rolling
 /// lookup, which its rolling bound does not count.
-pub const COMPACT_LISTING: u64 = 1;
 const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
 
 pub fn plugin() -> PathBuf {

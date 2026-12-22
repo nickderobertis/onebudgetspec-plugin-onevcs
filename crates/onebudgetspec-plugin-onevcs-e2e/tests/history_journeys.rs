@@ -7,9 +7,8 @@ use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
 use support::{
-    ARTIFACT, COMPACT_LISTING, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, ROLLING_FILE,
-    Repository, Saved, archive, assert_conforms, budget_run, carried_forward, rolling,
-    rolling_archive, run_time,
+    ARTIFACT, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, ROLLING_FILE, Repository, Saved,
+    archive, assert_conforms, budget_run, carried_forward, rolling, rolling_archive, run_time,
 };
 
 /// A base-branch job as the action runs it: read, carry forward, then upload unless the
@@ -915,6 +914,7 @@ fn an_output_that_cannot_be_written_leaves_no_file_and_says_so() {
     std::fs::create_dir(&locked).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
     let path = locked.join("rolling.json");
+    host.clear_requests();
     let answer = host.run_history(repository.path(), &head, &path);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(answer.code, Some(1), "{}", answer.report);
@@ -926,8 +926,8 @@ fn an_output_that_cannot_be_written_leaves_no_file_and_says_so() {
     assert_eq!(answer.report["status"], "unavailable");
     assert_eq!(
         answer.report["cost"]["rest_requests"],
-        COMPACT_LISTING + 3,
-        "the read's cost is still reported"
+        host.paths().len(),
+        "the read's cost is still reported, as every request the host received"
     );
     assert!(!path.exists());
 }
@@ -1038,8 +1038,8 @@ fn a_paginated_listing_can_pass_the_limit_and_then_nothing_further_starts() {
             .any(|path| path.contains(&format!("/runs/{older_run}/"))),
         "{paths:?}"
     );
-    // That listing succeeded, so its cost is whole.
-    assert_eq!(answer.report["cost"]["rest_requests"], COMPACT_LISTING + 7);
+    // That listing succeeded, so its cost is whole: every request the host received.
+    assert_eq!(answer.report["cost"]["rest_requests"], host.paths().len());
 }
 
 /// The other documented limit: a failed query reports no cost, so a failure on a later page
@@ -1064,18 +1064,24 @@ fn a_later_page_failure_undercounts_only_by_the_documented_pages() {
     assert!(reason.contains("could not list its artifacts"), "{reason}");
     assert!(reason.contains("500"), "{reason}");
 
-    // The host saw the run listing and three artifact pages; the report holds the run
-    // listing and one request for the failed artifact listing.
+    // The host saw the run listing and three artifact pages; the report holds every
+    // request but the failed listing's pages after its first.
     assert_eq!(host.rolling_paths().len(), 4, "{:?}", host.rolling_paths());
+    let later_pages = host
+        .rolling_paths()
+        .iter()
+        .filter(|path| path.contains("/artifacts"))
+        .count()
+        - 1;
     assert_eq!(
         answer.report["cost"]["rest_requests"],
-        COMPACT_LISTING + 2,
+        host.paths().len() - later_pages,
         "{}",
         answer.report
     );
     assert_eq!(
-        answer.report["cost"]["requests"].as_array().unwrap().len() as u64,
-        COMPACT_LISTING + 2
+        answer.report["cost"]["requests"].as_array().unwrap().len(),
+        host.paths().len() - later_pages
     );
 }
 
