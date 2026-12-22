@@ -1,9 +1,12 @@
 # onebudgetspec-plugin-onevcs
 
 A general onebudgetspec-to-onevcs tool, independent of GitHub Actions: it delivers
-onebudgetspec reports to one standing change-request comment and reads saved base-branch
-results back. It needs no Actions variables, onevcs session or registry; GitHub is reached
-through `gh`, authenticated by `GH_TOKEN` or `GITHUB_TOKEN`. Comparison and rendering stay in
+onebudgetspec reports to one standing change-request comment, reads saved base-branch
+results back, and is the provider onebudgetspec's history asks about version control and CI.
+It needs no Actions variables, onevcs session or registry. Version control and its host are
+reached only through [onevcs](https://crates.io/crates/onevcs), which runs `gh` authenticated
+by `GH_TOKEN` or `GITHUB_TOKEN`; nothing here starts `git` or `gh` itself. Comparison,
+rendering and the history's meaning stay in
 [onebudgetspec-core](https://crates.io/crates/onebudgetspec-core), whose types this imports.
 
 ## Installation
@@ -14,7 +17,11 @@ Once the first crate has been published, install with stable Rust and Cargo:
 cargo install onebudgetspec-plugin-onevcs --locked
 onebudgetspec-plugin-onevcs --help
 onebudgetspec-plugin-onevcs --version
+onebudgetspec-provider --version
 ```
+
+The one install puts both executables on `PATH`: `onebudgetspec-plugin-onevcs` and
+`onebudgetspec-provider`.
 
 Supported tool platforms: Linux, macOS and Windows. Until that first release,
 CI packages the crate, installs from the extracted packaged directory with
@@ -39,31 +46,76 @@ edit or other history store. A stale head, refused permission, failed post or ma
 request is `delivered: false` with a reason and exit 0; the caller's budget verdict is untouched.
 Callers serialize writers per destination and key, because the host has no atomic create.
 
-## History
+## History provider
+
+`onebudgetspec-provider` is the program onebudgetspec's `provider` setting names by default,
+so once it is on `PATH` and a GitHub credential is set, history already saved in CI
+artifacts reads with no other setup:
+
+```sh
+export GH_TOKEN="$(gh auth token)"   # or GITHUB_TOKEN; actions: read and contents: read
+onebudgetspec history list --unit github.com/OWNER/NAME
+```
+
+It speaks the provider protocol of `onebudgetspec_core::history::provider`: one JSON request on
+stdin, one JSON answer on stdout, and on failure exit 1 with the reason on stderr. A Rust
+program links the same thing as `onebudgetspec_plugin_onevcs::OnevcsProvider`, which implements
+`onebudgetspec_core::history::provider::Provider`. A repository is `OWNER/NAME` or
+`github.com/OWNER/NAME`.
+
+| Operation | Answered from |
+| --- | --- |
+| `workspace` | onevcs's reads of the checkout: the repository its origin names, its commit, branch and cleanliness |
+| `entries` | `onevcs::host_query::named_artifacts`: each artifact's id is its `key` and its run's branch its `ref`, in the host's listing order (by id, not always by creation time); nothing is sorted or stopped by time. An artifact whose run came from a fork is left out, whatever its branch is called |
+| `entry` | one artifact downloaded, its JSON files written into the directory asked; an archive or member over 64 MB, or any member whose name is not a plain file name, refuses the whole entry |
+| `commits` | `onevcs::host_query::commits`, or `onevcs::history::commit_facts` from the checkout when a directory is given, which asks the host nothing |
+
+`revision` is handed to the host and back unread, so a look when nothing is new is one
+conditional request that GitHub answers 304 and does not charge; every answer's `cost` is
+onevcs's own count of the requests sent and of those charged. What onebudgetspec asks of the
+host per repository is in its README: nothing on a filled cache, one free listing when nothing
+is new, and two charged requests for a new commit or a first load of a repository that saves the
+compact file.
+
+> `workspace` needs onevcs's read of a checkout's branch and cleanliness, which onevcs 0.77
+> does not publish: until it does, `workspace` refuses with that reason, so a checkout with
+> no `repositories` setting and `check --record` cannot use this provider yet.
+
+## History verb
 
 ```sh
 onebudgetspec-plugin-onevcs history --repo OWNER/NAME --base-ref REF --base-sha SHA \
-  --workflow ID --artifact-name NAME --output PATH
+  --workflow ID --artifact-name NAME [--history-artifact-name NAME] --output PATH
 ```
 
-Run it inside a full-history checkout. It lists one page of completed push runs of that
-workflow on that exact branch, keeps those local git proves reach `--base-sha`, and reads the
-nearest by ancestry, never by timestamp. The run's artifact `NAME` must hold
+Run it inside a full-history checkout. It first reads the compact file, `budget-history.json`,
+from the newest `--history-artifact-name` artifact (`budget-history` by default) whose commit
+is in `--base-sha`'s history and whose run is this repository's own: one listing and one
+download. The file must name the repository and branch, end at that artifact's own run, and
+hold its commits in the branch's order; one that does not is refused with its reason in
+`skipped` and never used. Where a repository has no such file, it reads the 20-commit file as
+follows. Either way it writes the file it read as it stands: a `history-pack` with everything
+it carries, or a `RollingHistory`. Ancestry is proven through onevcs's reads of the checkout.
+
+For the 20-commit file it lists one page of completed push runs of that workflow on that
+exact branch, keeps those the checkout proves reach `--base-sha`, and reads the nearest by
+ancestry, never by timestamp. The run's artifact `NAME` must hold
 `rolling-history.json` at its root: a core `RollingHistory`, oldest commit first, whose last
 entry is that run's latest attempt at its head and whose every embedded commit is an ancestor
 of the next. A file failing any of that is refused whole and the next run is tried, within five
-REST requests for the whole lookup (three normally); the first valid file is the only one used, and
+REST requests for this lookup (three normally), besides the one compact listing; the first valid file is the only one used, and
 files are never merged. The limit is checked between onevcs calls, so two gaps remain: one artifact
 listing of several pages can pass it before returning, and a failure on a later page reports no
 cost, counting that listing as one request. A base run's artifacts normally fit one page.
 
 | Exit | `PATH` | Meaning |
 | --- | --- | --- |
-| 0 | the `RollingHistory` JSON | a proven history |
+| 0 | the `history-pack` or `RollingHistory` JSON | a proven history |
 | 1 | absent, even if it existed | no eligible history: an unavailable baseline, or a fresh base history; the reason is on stderr |
 | 2 | untouched | invalid arguments |
 
-Stdout is JSON on exit 0 and 1: `status`, `selected` or `reason`, `skipped` (refused runs),
+Stdout is JSON on exit 0 and 1: `status`, `selected` (with the `file` read) or `reason`,
+`skipped` (refused runs and compact files),
 `lost` (reachable base commits the history does not hold, for example after a failed upload or
 a concurrent push) and `cost`, the onevcs `QueryCost` for job telemetry. Appending a run, trimming
 to 20 commits and uploading belong to the caller's base job.
@@ -98,8 +150,11 @@ The declared release probe needs Python 3.11+ and curl; it reads public crates.i
 without credentials. Tests stub only that external registry and run real onevcs
 with isolated temporary host state, never modifying the host registry.
 
-The plugin crate's journeys run real `gh` (preinstalled on CI's runners) against a local
-server, offline. `tests/fixtures/github-wire.json` holds GitHub's answers; `just record-github-wire`
+The plugin crate's journeys and the provider journeys run real `gh` (preinstalled on CI's
+runners) against a local server, offline; the provider journeys reach it with
+`GH_HOST=github.localhost` and `HTTP_PROXY`. `tests/fixtures/recorded/` in the e2e crate holds
+one real `budget-results` artifact of the public `nickderobertis/onepipeline-ui`, recorded
+read-only before the provider existed. `tests/fixtures/github-wire.json` holds GitHub's answers; `just record-github-wire`
 re-records it read-only from public comments and needs `gh auth`. Run it when a wire test fails
 after a onevcs or `@octokit` package upgrade, or to check for GitHub drift, then review its diff.
 
