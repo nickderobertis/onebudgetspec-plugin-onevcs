@@ -38,11 +38,16 @@ fn report(count: u64, covered: u64) -> std::process::Output {
             "functions": {"count": 0, "covered": 0, "percent": 0},
         }}],
     });
-    report_from(&summary.to_string(), 0)
+    report_with_table(&summary.to_string(), 0, 0)
 }
 
 /// Runs `coverage.sh --report` with a stub `cargo` whose JSON summary prints `summary` and exits `status`.
 fn report_from(summary: &str, status: i32) -> std::process::Output {
+    report_with_table(summary, status, 0)
+}
+
+/// As `report_from`, with the stub's human-readable table exiting `table_status`.
+fn report_with_table(summary: &str, status: i32, table_status: i32) -> std::process::Output {
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("bin");
     fs::create_dir(&bin).unwrap();
@@ -50,19 +55,20 @@ fn report_from(summary: &str, status: i32) -> std::process::Output {
     fs::write(temp.path().join("target/coverage-ran"), "").unwrap();
     fs::write(temp.path().join("summary.json"), summary).unwrap();
     fs::write(temp.path().join("summary.status"), status.to_string()).unwrap();
+    fs::write(temp.path().join("table.status"), table_status.to_string()).unwrap();
     let stub = bin.join("cargo");
     fs::write(
         &stub,
         "#!/bin/bash\n\
          case \"$*\" in\n\
          'llvm-cov report --summary-only --json') printf '%s\\n' \"$(<summary.json)\"; exit \"$(<summary.status)\" ;;\n\
-         'llvm-cov report --summary-only') echo 'TOTAL table' ;;\n\
+         'llvm-cov report --summary-only') echo 'TOTAL table'; exit \"$(<table.status)\" ;;\n\
          *) echo \"unexpected cargo $*\" >&2; exit 99 ;;\n\
          esac\n",
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
     let python = [
         "/usr/bin/python3",
         "/usr/local/bin/python3",
@@ -98,6 +104,20 @@ fn source_below_the_floor_fails_with_the_table_and_shortfall() {
     assert!(error.contains("TOTAL table"), "{error}");
     assert!(error.contains("949/1000 (94.90%)"), "{error}");
     assert!(error.contains("below the 95% floor"), "{error}");
+}
+
+#[test]
+fn a_failed_table_is_reported_and_the_floor_still_fails() {
+    let summary = r#"{"data": [{"totals": {"lines": {"count": 1000, "covered": 949}}}]}"#;
+    let output = report_with_table(summary, 0, 1);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("could not print the uncovered-lines table"),
+        "{error}"
+    );
+    assert!(error.contains("rerun --report"), "{error}");
+    assert!(error.contains("949/1000 (94.90%)"), "{error}");
 }
 
 #[test]

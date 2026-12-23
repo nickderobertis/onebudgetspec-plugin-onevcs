@@ -33,7 +33,9 @@ else:
       none) echo "coverage: the selection measured no source lines; no floor to enforce" ;;
       pass*) ;;
       *)
-        cargo llvm-cov report --summary-only >&2 || true
+        if ! cargo llvm-cov report --summary-only >&2; then
+          echo "coverage: could not print the uncovered-lines table; fix cargo llvm-cov's error above and rerun --report" >&2
+        fi
         echo "coverage: ${verdict#fail } of lines covered is below the 95% floor; add tests for the uncovered lines above" >&2
         exit 1 ;;
     esac
