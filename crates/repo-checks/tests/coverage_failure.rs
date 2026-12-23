@@ -25,11 +25,6 @@ fn missing_coverage_plugin_reports_the_cause_and_recovery() {
 
 /// Runs `coverage.sh --report` with a stub `cargo` whose union measured `covered` of `count` lines.
 fn report(count: u64, covered: u64) -> std::process::Output {
-    let temp = tempfile::tempdir().unwrap();
-    let bin = temp.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    fs::create_dir(temp.path().join("target")).unwrap();
-    fs::write(temp.path().join("target/coverage-ran"), "").unwrap();
     let percent = if count == 0 {
         0.0
     } else {
@@ -43,13 +38,24 @@ fn report(count: u64, covered: u64) -> std::process::Output {
             "functions": {"count": 0, "covered": 0, "percent": 0},
         }}],
     });
-    fs::write(temp.path().join("summary.json"), summary.to_string()).unwrap();
+    report_from(&summary.to_string(), 0)
+}
+
+/// Runs `coverage.sh --report` with a stub `cargo` whose JSON summary prints `summary` and exits `status`.
+fn report_from(summary: &str, status: i32) -> std::process::Output {
+    let temp = tempfile::tempdir().unwrap();
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(temp.path().join("target")).unwrap();
+    fs::write(temp.path().join("target/coverage-ran"), "").unwrap();
+    fs::write(temp.path().join("summary.json"), summary).unwrap();
+    fs::write(temp.path().join("summary.status"), status.to_string()).unwrap();
     let stub = bin.join("cargo");
     fs::write(
         &stub,
         "#!/bin/bash\n\
          case \"$*\" in\n\
-         'llvm-cov report --summary-only --json') printf '%s\\n' \"$(<summary.json)\" ;;\n\
+         'llvm-cov report --summary-only --json') printf '%s\\n' \"$(<summary.json)\"; exit \"$(<summary.status)\" ;;\n\
          'llvm-cov report --summary-only') echo 'TOTAL table' ;;\n\
          *) echo \"unexpected cargo $*\" >&2; exit 99 ;;\n\
          esac\n",
@@ -102,4 +108,28 @@ fn source_at_the_floor_passes_quietly() {
         output.stdout.is_empty() && output.stderr.is_empty(),
         "{output:?}"
     );
+}
+
+#[test]
+fn a_failed_summary_names_the_recovery() {
+    let output = report_from("error: no profile data", 1);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("could not summarize the measured union"),
+        "{error}"
+    );
+    assert!(error.contains("--clear and remeasure"), "{error}");
+}
+
+#[test]
+fn an_unreadable_summary_names_the_recovery() {
+    let output = report_from("not json", 0);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("could not read cargo llvm-cov's JSON summary"),
+        "{error}"
+    );
+    assert!(error.contains("retry"), "{error}");
 }

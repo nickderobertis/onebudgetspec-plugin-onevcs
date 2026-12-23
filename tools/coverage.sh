@@ -8,7 +8,10 @@ case "${1:-}" in
     exit 0 ;;
   --report)
     [ -f target/coverage-ran ] || exit 0
-    summary="$(cargo llvm-cov report --summary-only --json)"
+    if ! summary="$(cargo llvm-cov report --summary-only --json)"; then
+      echo "coverage: could not summarize the measured union; fix cargo llvm-cov's error above, or rerun with --clear and remeasure" >&2
+      exit 1
+    fi
     # Tests-only packages measure no source; a selection of only those has nothing to floor.
     verdict="$(python3 -I -c '
 import json, sys
