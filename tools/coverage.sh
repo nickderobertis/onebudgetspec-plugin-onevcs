@@ -17,6 +17,8 @@ case "${1:-}" in
 import json, sys
 lines = json.load(sys.stdin)["data"][0]["totals"]["lines"]
 count, covered = lines["count"], lines["covered"]
+if not all(type(n) is int for n in (count, covered)) or not 0 <= covered <= count:
+    sys.exit(f"line totals must be integers with 0 <= covered <= count, got {covered}/{count}")
 if count == 0:
     print("none")
 elif covered * 100 >= 95 * count:

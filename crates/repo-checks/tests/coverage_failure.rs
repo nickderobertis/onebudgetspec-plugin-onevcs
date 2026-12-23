@@ -133,3 +133,22 @@ fn an_unreadable_summary_names_the_recovery() {
     );
     assert!(error.contains("retry"), "{error}");
 }
+
+#[test]
+fn malformed_line_totals_are_rejected_not_floored() {
+    for lines in [
+        r#"{"count": "1000", "covered": 950}"#,
+        r#"{"count": 1000, "covered": 1001}"#,
+        r#"{"count": 1000, "covered": -1}"#,
+    ] {
+        let summary = format!(r#"{{"data": [{{"totals": {{"lines": {lines}}}}}]}}"#);
+        let output = report_from(&summary, 0);
+        assert_eq!(output.status.code(), Some(1), "{lines}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("0 <= covered <= count"), "{lines}: {error}");
+        assert!(
+            error.contains("could not read cargo llvm-cov's JSON summary"),
+            "{error}"
+        );
+    }
+}
