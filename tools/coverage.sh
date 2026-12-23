@@ -8,7 +8,31 @@ case "${1:-}" in
     exit 0 ;;
   --report)
     [ -f target/coverage-ran ] || exit 0
-    exec cargo llvm-cov report --summary-only --fail-under-lines 95 ;;
+    summary="$(cargo llvm-cov report --summary-only --json)"
+    # Tests-only packages measure no source; a selection of only those has nothing to floor.
+    verdict="$(python3 -I -c '
+import json, sys
+lines = json.load(sys.stdin)["data"][0]["totals"]["lines"]
+count, covered = lines["count"], lines["covered"]
+if count == 0:
+    print("none")
+elif covered * 100 >= 95 * count:
+    print(f"pass {covered}/{count}")
+else:
+    print(f"fail {covered}/{count} ({covered * 100 / count:.2f}%)")
+' <<<"$summary")" || {
+      echo "coverage: could not read cargo llvm-cov's JSON summary; fix the error above and retry" >&2
+      exit 1
+    }
+    case "$verdict" in
+      none) echo "coverage: the selection measured no source lines; no floor to enforce" ;;
+      pass*) ;;
+      *)
+        cargo llvm-cov report --summary-only >&2 || true
+        echo "coverage: ${verdict#fail } of lines covered is below the 95% floor; add tests for the uncovered lines above" >&2
+        exit 1 ;;
+    esac
+    exit 0 ;;
   ""|-*|*[!A-Za-z0-9_-]*) echo "coverage: pass a Cargo package, --clear or --report" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="$PWD/target/llvm-cov-target"
