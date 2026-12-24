@@ -2027,6 +2027,96 @@ fn an_update_that_is_not_this_branchs_own_push_is_refused_alone_and_named() {
     }
 }
 
+/// A checkpoint is a proven history of its own: later pushes that saved nothing usable leave
+/// it the answer, each refusal named.
+#[test]
+fn a_checkpoint_followed_only_by_refused_updates_is_itself_the_history() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 3);
+    let file = &branch.per_push(&[push(0)])[0];
+    let entry = branch.entry(&push(1));
+    // A run core refuses to fold: it filled in a commit the branch does not hold.
+    let mut stranger = branch.measured(1, 1);
+    stranger.run.head_sha = "d".repeat(40);
+    let own = serde_json::to_vec(&branch.measured(1, 2)).unwrap();
+    let update = HistoryUpdate::new(REPOSITORY, BASE_REF, branch.sha(1), vec![stranger]);
+    let unfoldable = archive(&[
+        (RUN_FILE, &own),
+        (UPDATE_FILE, &serde_json::to_vec(&update).unwrap()),
+    ]);
+
+    // Each case: what the push after the checkpoint left, and why each entry is refused.
+    type Case<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a [&'a str]);
+    let cases: Vec<Case<'_>> = vec![
+        ("nothing was saved", Box::new(|| {}), &[]),
+        (
+            "none was this branch's own live entry",
+            Box::new(|| {
+                let fork = Saved {
+                    fork: true,
+                    ..branch.saved(8003, 1)
+                };
+                let other_branch = Saved {
+                    branch: "release",
+                    ..branch.saved(8002, 1)
+                };
+                let expired = Saved {
+                    expired: true,
+                    ..branch.saved(8001, 1)
+                };
+                for saved in [fork, other_branch, expired] {
+                    host.save_named(&saved, &entry);
+                }
+            }),
+            &[
+                "its run is a fork's",
+                "its run is of another branch",
+                "its artifact has expired",
+            ],
+        ),
+        (
+            "not an archive",
+            Box::new(|| host.save_named(&branch.saved(8001, 1), b"not a zip")),
+            &["artifact is not a readable archive"],
+        ),
+        (
+            "not a saved run",
+            Box::new(|| host.save_named(&branch.saved(8001, 1), &archive(&[(RUN_FILE, b"{}")]))),
+            &["it is not a saved run"],
+        ),
+        (
+            "core refuses its runs",
+            Box::new(|| host.save_named(&branch.saved(8001, 1), &unfoldable)),
+            &["do not list"],
+        ),
+    ];
+    for (name, arrange, refused) in cases {
+        host.update(|state| state["named"] = json!({}));
+        branch.checkpoint(0, file);
+        arrange();
+        for flags in FLAGS {
+            let answer = fold(&branch, &repository, flags);
+            assert_folded(&answer, file, 0);
+            assert_eq!(answer.stderr, "", "{name}");
+            assert_eq!(
+                answer.report["checkpoint"],
+                json!({"run_id": "1", "head_sha": branch.sha(0), "artifact_id": "3001"}),
+                "{name}"
+            );
+            assert_eq!(answer.report["commits_after_checkpoint"], 2, "{name}");
+            assert_eq!(answer.report["selected"]["artifact_id"], "3001", "{name}");
+            let skipped = answer.report["skipped"].as_array().unwrap();
+            assert_eq!(skipped.len(), refused.len(), "{name}: {}", answer.report);
+            for (skip, why) in skipped.iter().zip(refused) {
+                assert_eq!(skip["head_sha"], branch.sha(1), "{name}");
+                let reason = skip["reason"].as_str().unwrap();
+                assert!(reason.contains(why), "{name}: {reason}");
+            }
+        }
+    }
+}
+
 /// The report of the release before folding, for a repository it saved: every member it had,
 /// with the ones added since holding nothing.
 #[track_caller]
@@ -2145,6 +2235,8 @@ fn a_fresh_repository_is_empty_and_its_pushes_fold_from_no_checkpoint() {
     // Pull requests save results before any base push does.
     branch.save_pull_requests(2);
     for flags in FLAGS {
+        // Another read's file, which cannot pass for this answer's.
+        std::fs::write(host.root.path().join("folded.json"), "stale").unwrap();
         let answer = fold(&branch, &repository, flags);
         assert_eq!(answer.code, Some(0), "{}", answer.stderr);
         assert_eq!(answer.stderr, "");
@@ -2204,19 +2296,66 @@ fn a_repository_whose_every_entry_is_refused_is_unavailable_until_its_next_push(
     let repository = Repository::new();
     let host = Host::new(&"0".repeat(40));
     let branch = Branch::linear(&host, &repository, 1);
-    branch.save_bytes(0, &archive(&[(RUN_FILE, b"{}")]));
-    for flags in FLAGS {
-        let answer = fold(&branch, &repository, flags);
-        let reason = assert_unavailable(&answer);
-        assert!(reason.contains("see skipped"), "{reason}");
-        assert!(reason.contains("could be used"), "{reason}");
-        assert!(
-            answer
-                .disclosed("skipped")
-                .iter()
-                .all(|head| head == branch.sha(0))
-        );
+    type Case<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a str);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "a fork's entry at a base commit",
+            Box::new(|| {
+                let fork = Saved {
+                    fork: true,
+                    ..branch.saved(8001, 0)
+                };
+                host.save_named(&fork, &branch.entry(&push(0)));
+            }),
+            "its run is a fork's",
+        ),
+        (
+            "another branch's entry at a base commit",
+            Box::new(|| {
+                let other_branch = Saved {
+                    branch: "release",
+                    ..branch.saved(8001, 0)
+                };
+                host.save_named(&other_branch, &branch.entry(&push(0)));
+            }),
+            "its run is of another branch",
+        ),
+        (
+            "a compact file and nothing else",
+            Box::new(|| branch.checkpoint(0, b"{}")),
+            "it is not a compact history",
+        ),
+        (
+            "a base push's invalid run",
+            Box::new(|| branch.save_bytes(0, &archive(&[(RUN_FILE, b"{}")]))),
+            "it is not a saved run",
+        ),
+    ];
+    for (name, arrange, why) in cases {
+        host.update(|state| state["named"] = json!({}));
+        arrange();
+        for flags in FLAGS {
+            let answer = fold(&branch, &repository, flags);
+            let reason = assert_unavailable(&answer);
+            assert!(reason.contains("see skipped"), "{name}: {reason}");
+            assert!(reason.contains("could be used"), "{name}: {reason}");
+            assert_eq!(answer.report["past_fold_limit"], Value::Null, "{name}");
+            let skipped = answer.report["skipped"].as_array().unwrap();
+            assert!(
+                skipped.iter().all(|skip| skip["head_sha"] == branch.sha(0)),
+                "{name}: {}",
+                answer.report
+            );
+            assert!(
+                skipped
+                    .iter()
+                    .any(|skip| skip["reason"].as_str().unwrap().contains(why)),
+                "{name}: {}",
+                answer.report
+            );
+        }
     }
+    host.update(|state| state["named"] = json!({}));
 
     // The next push saves its own valid entry, which its successor folds from no checkpoint;
     // that successor then saves the first checkpoint, and is read from it.
@@ -2317,6 +2456,11 @@ fn an_unanswered_lookup_is_never_taken_for_no_history() {
             Box::new(|| host.update(|state| state["gone"] = json!([1003]))),
             "whether base run 3 saved one is unknown: could not download its artifact",
         ),
+        (
+            "the listing of base pushes' results fails",
+            Box::new(|| host.update(|state| state["named_status"] = json!({ARTIFACT: 500}))),
+            "could not list the budget-results artifacts",
+        ),
     ];
     for (name, arrange, why) in cases {
         host.update(|state| {
@@ -2347,4 +2491,71 @@ fn an_unanswered_lookup_is_never_taken_for_no_history() {
         "{reason}"
     );
     assert_eq!(answer.report["commits_after_checkpoint"], 2);
+}
+
+/// The branch's own commits decide what is after a checkpoint and the order it folds in, so
+/// a commit the checkout cannot state in full leaves the history unavailable.
+#[test]
+fn a_branch_the_checkout_cannot_list_is_unavailable_rather_than_folded() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let undatable = repository.undatable_commit();
+    let output = host.root.path().join("folded.json");
+    let unavailable = |answer: &HistoryAnswer| {
+        let reason = assert_unavailable(answer).to_owned();
+        assert!(
+            reason.contains("has a committer time no timestamp names"),
+            "{reason}"
+        );
+        assert_eq!(answer.report["past_fold_limit"], Value::Null);
+    };
+
+    // With no checkpoint, the whole branch is asked for.
+    for flags in FLAGS {
+        unavailable(&host.fold_history(repository.path(), &undatable, &output, flags));
+    }
+
+    // Older than the checkpoint, it is met once the updates after it are to be packed.
+    repository.commit();
+    let head = repository.commit();
+    let branch = Branch::new(&host, &repository, &format!("{undatable}..{head}"));
+    let pushes = [push(0), push(1)];
+    branch.checkpoint(0, &branch.per_push(&pushes)[0]);
+    branch.save(&pushes);
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        unavailable(&answer);
+        assert_eq!(answer.report["checkpoint"]["artifact_id"], "3001");
+        assert_eq!(answer.report["commits_after_checkpoint"], 1);
+    }
+
+    // Newer than the checkpoint, it is among the commits after it.
+    let undatable = repository.undatable_commit();
+    for flags in FLAGS {
+        host.clear_requests();
+        unavailable(&host.fold_history(repository.path(), &undatable, &output, flags));
+        assert_eq!(updates_downloaded(&host), Vec::<u64>::new());
+    }
+}
+
+#[test]
+fn a_folded_history_that_cannot_be_written_is_unavailable_and_keeps_its_checkpoint() {
+    use std::os::unix::fs::PermissionsExt;
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 2);
+    let pushes = [push(0), push(1)];
+    branch.checkpoint(0, &branch.per_push(&pushes)[0]);
+    branch.save(&pushes);
+    let locked = host.root.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let path = locked.join("folded.json");
+    for flags in FLAGS {
+        let answer = host.fold_history(repository.path(), branch.sha(1), &path, flags);
+        let reason = assert_unavailable(&answer);
+        assert!(reason.contains("choose a writable --output"), "{reason}");
+        assert_eq!(answer.report["checkpoint"]["artifact_id"], "3001");
+        assert_eq!(answer.report["commits_after_checkpoint"], 1);
+    }
 }

@@ -108,6 +108,8 @@ the next base push writes one; `--fold-all` folds however many there are, which 
 push reads with. It is unavailable too when a download fails, or when the artifact listing
 stops at 50 pages of 100 before every base commit after the checkpoint has its update: ids do
 not follow creation time, so only a listing read to its end shows that a commit saved nothing.
+A checkpoint whose later entries were all refused is itself the answer; with no checkpoint,
+entries that were all refused leave the history unavailable until a base push saves a valid one.
 
 For the 20-commit file it lists one page of completed push runs of that workflow on that
 exact branch, keeps those the checkout proves reach `--base-sha`, and reads the nearest by

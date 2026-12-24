@@ -606,6 +606,20 @@ impl Repository {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    /// A commit dated in the year 10000, which git records and no RFC 3339 time can say.
+    pub fn undatable_commit(&self) -> String {
+        let output = Command::new("git")
+            .current_dir(self.path())
+            .env("GIT_COMMITTER_DATE", "@253402300800 +0000")
+            .args(["-c", "user.name=fixture"])
+            .args(["-c", "user.email=fixture@example.test"])
+            .args(["commit", "--quiet", "--allow-empty", "-m", "undatable"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        self.git(&["rev-parse", "HEAD"])
+    }
+
     /// A commit on its own branch, leaving the current branch where it was.
     pub fn divergent_commit(&self, from: &str) -> String {
         let back = self.git(&["rev-parse", "HEAD"]);

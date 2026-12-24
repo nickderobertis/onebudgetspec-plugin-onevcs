@@ -28,9 +28,9 @@ const PAGES: [u32; 3] = [1, 5, ENTRY_PAGES];
 
 /// What following a checkpoint, or none, came to.
 pub(super) enum Followed {
-    /// The listing held no base-branch entry to fold.
+    /// The listing held nothing that could pass for an update.
     Nothing,
-    /// The listing held base-branch entries, and every one was refused.
+    /// The listing held entries that could pass for updates, and every one was refused.
     AllRefused,
     /// The file the newest folded push would have saved.
     Folded {
@@ -84,6 +84,8 @@ pub(super) fn follow(
     if commits.is_empty() {
         return Followed::Nothing;
     }
+    // No journey fails this one: git has just listed `commits` up to the same head, so only a
+    // stand-in git, which these tests never use, could. The branch listing's failure has one.
     let ancestors = match checkout.ancestors() {
         Ok(ancestors) => ancestors,
         Err(reason) => return Followed::unavailable(reason),
@@ -125,9 +127,7 @@ pub(super) fn follow(
         return Followed::Nothing;
     };
     let Sorted { eligible, refused } = sorted(request, &listing.artifacts, commits, &ancestors);
-    let any_refused = refused
-        .iter()
-        .any(|(artifact, _)| claims_base(request, artifact));
+    let any_refused = !refused.is_empty();
     for (artifact, reason) in &refused {
         spent.skip_artifact(artifact, reason);
     }
@@ -147,6 +147,8 @@ pub(super) fn follow(
         ));
     }
 
+    // No journey fails this one: onevcs refuses a listing whose times are not RFC 3339, and a
+    // failed listing has its own.
     let chosen = match chosen(checkpoint, &eligible, commits) {
         Ok(chosen) => chosen,
         Err(reason) => return Followed::unavailable(reason),
@@ -246,6 +248,8 @@ fn folded(
             runs,
             folded: count,
         },
+        // No journey fails this one: core just made the pack, and no input leaves it
+        // unwritable.
         Err(error) => {
             Followed::unavailable(format!("the folded history cannot be written: {error}"))
         }
@@ -254,11 +258,6 @@ fn folded(
 
 fn not_folded(reason: &str) -> String {
     format!("{RUN_FILE} was not folded: {reason}")
-}
-
-/// Whether `artifact` says it is of a run of this repository's base branch.
-fn claims_base(request: &HistoryRequest, artifact: &NamedArtifact) -> bool {
-    artifact.same_repository && artifact.head_branch.as_deref() == Some(request.base_ref.as_str())
 }
 
 /// Sort a listing by what the host and the checkout say of each entry. A pull request's own
