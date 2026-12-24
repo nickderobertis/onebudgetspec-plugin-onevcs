@@ -1,7 +1,8 @@
 //! Real installed executables and real git; only GitHub's HTTP boundary is doubled.
-//!
-//! Each journey binary compiles this module and uses its own part of it.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each journey binary compiles this whole module and uses its own part of it"
+)]
 pub mod twin;
 
 use std::{
