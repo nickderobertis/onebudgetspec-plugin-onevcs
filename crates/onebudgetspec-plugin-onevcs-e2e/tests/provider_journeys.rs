@@ -1263,6 +1263,11 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
     assert!(answered == before(117), "a cold read");
     assert!(answered[0].contains("budget-000"), "{}", answered[0]);
 
+    // This build still reads what that release saved as it did.
+    let cache = tempfile::tempdir().unwrap();
+    let still = store(built(&twin.earlier), cache.path());
+    assert!(answers(&twin.earlier, &still, SLUG).0 == answered);
+
     // Nothing new: that page alone, which the host does not charge for.
     let (again, requests) = read(warm.path());
     assert_eq!(requests, [list(304)]);
