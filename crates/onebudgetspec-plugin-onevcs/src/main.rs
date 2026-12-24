@@ -1,5 +1,6 @@
 use std::{
     io::{self, Read, Write},
+    num::NonZeroU32,
     path::PathBuf,
     process::ExitCode,
 };
@@ -7,7 +8,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use onebudgetspec_core::delivery::{DeliveryResult, PublishRequest, Reporter};
 use onebudgetspec_plugin_onevcs::{
-    history::{self, ArtifactName, HistoryRequest, Resolution},
+    history::{self, ArtifactName, FoldLimit, HistoryRequest, Resolution},
     reporter::{self, OnevcsReporter},
 };
 use onevcs::host_query::{CommitSha, PositiveId, RepositorySlug};
@@ -30,14 +31,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Write the newest saved history a base head can prove it descends from.
+    /// Write the saved history of a base branch, up to a base head.
     ///
-    /// Run it inside a full-history checkout. The compact file of the newest
-    /// --history-artifact-name artifact whose commit the base head reaches is read first;
-    /// where there is none, the newest rolling file. Exit 0: PATH holds the file read as
-    /// it was saved, a history-pack or a RollingHistory. Exit 1: no eligible history, and
-    /// PATH does not exist. Either way, standard output is a JSON report of the selected
-    /// artifact, every refused or lost run with its reason, and the REST request cost.
+    /// Run it inside a full-history checkout. The checkpoint, the compact file of the newest
+    /// --history-artifact-name artifact whose commit the base head reaches, is read first,
+    /// and the --artifact-name results of the base pushes after it are folded in; where
+    /// there is none, the newest rolling file; where there is neither, every saved base push
+    /// is folded. Exit 0: PATH holds a history-pack or a RollingHistory, or, with status
+    /// "empty", does not exist because no history does yet. Exit 1: the history is
+    /// unavailable, and PATH does not exist. Either way, standard output is a JSON report of
+    /// the checkpoint, what was folded, every refused or lost run with its reason, and the
+    /// REST request cost.
     History(HistoryArgs),
 }
 
@@ -56,13 +60,21 @@ struct HistoryArgs {
     #[arg(long)]
     workflow: PositiveId,
     // llmlint: ignore-block[invalid_states_unrepresentable] Both names become `ArtifactName` in `run_history` before any read; they are taken as text here because a blank name has always been the verb's own refusal, exit 1 with its JSON report, and a clap parse error would exit 2.
-    /// Name of the artifact holding the rolling file.
+    /// Name of the artifact each base push saves its results in.
     #[arg(long)]
     artifact_name: String,
     /// Name of the artifact holding the compact file, read first.
     #[arg(long, default_value = history::DEFAULT_HISTORY_ARTIFACT)]
     history_artifact_name: String,
     // llmlint: ignore-end[invalid_states_unrepresentable]
+    /// Most base pushes after the newest checkpoint to fold; with more, the history is
+    /// unavailable.
+    #[arg(long, value_name = "N", default_value_t = history::DEFAULT_FOLD_LIMIT)]
+    fold_limit: NonZeroU32,
+    /// Fold every base push after the newest checkpoint, as a base push writing the next
+    /// one needs.
+    #[arg(long, conflicts_with = "fold_limit")]
+    fold_all: bool,
     /// Where to write the history JSON.
     #[arg(long)]
     output: PathBuf,
@@ -112,6 +124,11 @@ fn run_history(args: HistoryArgs) -> (io::Result<()>, ExitCode) {
             workflow: args.workflow,
             artifact_name,
             history_artifact_name,
+            fold_limit: if args.fold_all {
+                FoldLimit::All
+            } else {
+                FoldLimit::AtMost(args.fold_limit)
+            },
             checkout: PathBuf::from("."),
         };
         history::read_to_file(&request, &args.output)
@@ -119,7 +136,7 @@ fn run_history(args: HistoryArgs) -> (io::Result<()>, ExitCode) {
         history::refuse_to_file(history::USAGE_REFUSAL.into(), &args.output)
     };
     let answer = write_json(&report);
-    if let Resolution::Unavailable { reason } = &report.resolution {
+    if let Resolution::Unavailable { reason, .. } = &report.resolution {
         let diagnostic = writeln!(io::stderr().lock(), "error: history unavailable: {reason}");
         return (answer.and(diagnostic), ExitCode::FAILURE);
     }

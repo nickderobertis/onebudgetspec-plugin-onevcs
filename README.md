@@ -81,17 +81,33 @@ compact file.
 
 ```sh
 onebudgetspec-plugin-onevcs history --repo OWNER/NAME --base-ref REF --base-sha SHA \
-  --workflow ID --artifact-name NAME [--history-artifact-name NAME] --output PATH
+  --workflow ID --artifact-name NAME [--history-artifact-name NAME] \
+  [--fold-limit N | --fold-all] --output PATH
 ```
 
-Run it inside a full-history checkout. It first reads the compact file, `budget-history.json`,
-from the newest `--history-artifact-name` artifact (`budget-history` by default) whose commit
-is in `--base-sha`'s history and whose run is this repository's own: one listing and one
-download. The file must name the repository and branch, end at that artifact's own run, and
-hold its commits in the branch's order; one that does not is refused with its reason in
-`skipped` and never used. Where a repository has no such file, it reads the 20-commit file as
-follows. Either way it writes the file it read as it stands: a `history-pack` with everything
-it carries, or a `RollingHistory`. Ancestry is proven through onevcs's reads of the checkout.
+Run it inside a full-history checkout; ancestry is proven through onevcs's reads of it. It
+writes the compact history, `budget-history.json`, that the newest base push would have saved
+had every push saved one, from the first of these there is:
+
+1. **The checkpoint and the pushes after it.** The checkpoint is the compact file of the newest
+   `--history-artifact-name` artifact (`budget-history` by default) whose commit is in
+   `--base-sha`'s history and whose run is this repository's own. It must name the repository
+   and branch, end at that artifact's own run, and hold its commits in the branch's order.
+   Each later base push's `NAME` artifact, its `budget-run.json` and any
+   `history-update.json`, is folded onto it in commit order.
+2. **The 20-commit file**, a `RollingHistory` written as it stands, found as below.
+3. **Every saved base push**, folded from no checkpoint.
+
+An entry of a fork's run, of another branch, at a commit outside the base head's history, or
+whose files name another repository, branch or commit is refused alone, with its reason in
+`skipped`; its commit stays a gap. Pull requests' own entries are passed over.
+
+The history is never answered from part of the updates. It is unavailable, with no update
+downloaded, when more than `--fold-limit` of them (20 by default) follow the checkpoint, until
+the next base push writes one; `--fold-all` folds however many there are, which is what a base
+push reads with. It is unavailable too when a download fails, or when the artifact listing
+stops at 50 pages of 100 before every base commit after the checkpoint has its update: ids do
+not follow creation time, so only a listing read to its end shows that a commit saved nothing.
 
 For the 20-commit file it lists one page of completed push runs of that workflow on that
 exact branch, keeps those the checkout proves reach `--base-sha`, and reads the nearest by
@@ -106,12 +122,17 @@ cost, counting that listing as one request. A base run's artifacts normally fit 
 
 | Exit | `PATH` | Meaning |
 | --- | --- | --- |
-| 0 | the `history-pack` or `RollingHistory` JSON | a proven history |
-| 1 | absent, even if it existed | no eligible history: an unavailable baseline, or a fresh base history; the reason is on stderr |
+| 0 | the `history-pack` or `RollingHistory` JSON | `available`: a proven history |
+| 0 | absent, even if it existed | `empty`: the whole listing was read and no base push has saved anything yet |
+| 1 | absent, even if it existed | `unavailable`: a history that could not be read, or not whole; the reason is on stderr |
 | 2 | untouched | invalid arguments |
 
-Stdout is JSON on exit 0 and 1: `status`, `selected` (with the `file` read) or `reason`,
-`skipped` (refused runs and compact files),
+Stdout is JSON on exit 0 and 1: `status`; `selected` (the newest push the file reaches, with
+the `file` and its `entries`) or `reason`; `checkpoint` (`run_id`, `head_sha`, `artifact_id`)
+and `commits_after_checkpoint`, the base commits since, those that saved nothing included, both
+`null` with no checkpoint; `folded`, the updates folded; `past_fold_limit`
+(`after_checkpoint`, `fold_limit`, `checkpoint`), `null` unless that is why it is unavailable;
+`skipped` (refused runs, updates and compact files);
 `lost` (reachable base commits the history does not hold, for example after a failed upload or
 a concurrent push) and `cost`, the onevcs `QueryCost` for job telemetry. Appending a run, trimming
 to 20 commits and uploading belong to the caller's base job.

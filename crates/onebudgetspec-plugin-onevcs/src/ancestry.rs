@@ -3,9 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use onebudgetspec_core::history::Commit;
 use onevcs::Sha;
 use onevcs::history;
 use onevcs::host_query::CommitSha;
+
+use crate::provider::listed_commit;
 
 /// What the checkout can say about one commit relative to another.
 pub(crate) enum Relation {
@@ -73,6 +76,31 @@ impl<'a> Checkout<'a> {
         )
         .map_err(|reason| one_line(&reason.to_string()))?;
         Ok(between.len() as u64)
+    }
+
+    /// The base branch's own commits up to the base head, oldest first: its first-parent
+    /// line, which is what a base push packs by. After `after` when it is given.
+    pub(crate) fn branch(&self, after: Option<&str>) -> Result<Vec<Commit>, String> {
+        let after = after.map(|after| Sha(after.to_owned()));
+        let head = Sha(self.base.as_str().to_owned());
+        history::commit_facts(self.directory, after.as_ref(), &head, true)
+            .map_err(|reason| one_line(&reason.to_string()))?
+            .iter()
+            .rev()
+            .map(|facts| {
+                listed_commit(facts)
+                    .map(|listed| listed.commit)
+                    .map_err(|error| error.reason)
+            })
+            .collect()
+    }
+
+    /// Every commit the base head reaches, itself included, in one walk.
+    pub(crate) fn ancestors(&self) -> Result<HashSet<String>, String> {
+        let head = Sha(self.base.as_str().to_owned());
+        history::log(self.directory, None, &head, false)
+            .map(|commits| commits.into_iter().map(|commit| commit.id.0).collect())
+            .map_err(|reason| one_line(&reason.to_string()))
     }
 
     /// Whether `commits`, oldest first, are each an ancestor of the next, read in one walk

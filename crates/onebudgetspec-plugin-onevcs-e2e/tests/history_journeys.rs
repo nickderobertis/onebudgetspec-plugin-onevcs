@@ -2,13 +2,16 @@
 #![cfg(unix)]
 mod support;
 
+use std::path::Path;
+
 use onebudgetspec_core::comparison::{BudgetRun, ComparisonInput, RollingHistory};
-use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
+use onebudgetspec_core::history::{Commit, HistoryPack, HistoryUpdate, pack_append};
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
 use support::{
-    ARTIFACT, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, ROLLING_FILE, Repository, Saved,
-    archive, assert_conforms, budget_run, carried_forward, rolling, rolling_archive, run_time,
+    ARTIFACT, BASE_REF, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, REPOSITORY, ROLLING_FILE,
+    RUN_FILE, Repository, Saved, UPDATE_FILE, archive, assert_conforms, budget_run,
+    carried_forward, rolling, rolling_archive, run_time,
 };
 
 /// A base-branch job as the action runs it: read, carry forward, then upload unless the
@@ -505,12 +508,19 @@ fn missing_expired_and_failed_reads_are_explicitly_unavailable_within_the_reques
     let host = Host::new(&"0".repeat(40));
     let jobs = BaseJobs::new(&host, &repository, 1);
 
-    // First ever run: nothing listed.
+    // First ever run, on a host that will not list the base pushes.
     let first = repository.commit();
+    host.update(|state| state["named_status"] = json!({ARTIFACT: 500}));
     let answer = answer_after(&host, &repository, &first);
     assert_eq!(answer.code, Some(1));
     assert_eq!(answer.report["status"], "unavailable");
     assert!(answer.history.is_none());
+    let reason = answer.report["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("could not list the budget-results artifacts"),
+        "{reason}"
+    );
+    host.update(|state| state["named_status"] = json!({}));
     assert_eq!(
         answer.report["reason"].as_str().unwrap(),
         answer
@@ -1166,8 +1176,9 @@ fn the_newest_compact_file_is_printed_whole_from_one_listing_and_one_download() 
         [
             "/repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
             "/repos/owner/repo/actions/artifacts/3024/zip",
+            "/repos/owner/repo/actions/artifacts?name=budget-results&per_page=100",
         ],
-        "only that artifact listing and that one file"
+        "that one file, and what base pushes followed it"
     );
 
     // The file as it was saved: every commit and all it carries.
@@ -1218,6 +1229,7 @@ fn the_newest_compact_file_is_printed_whole_from_one_listing_and_one_download() 
         [
             "/repos/owner/repo/actions/artifacts?name=custom-history&per_page=100",
             "/repos/owner/repo/actions/artifacts/4023/zip",
+            "/repos/owner/repo/actions/artifacts?name=budget-results&per_page=100",
         ]
     );
 }
@@ -1344,7 +1356,9 @@ fn compact_artifacts_that_cannot_be_used_are_disclosed_and_the_rolling_file_is_r
     let cases: Vec<Case<'_>> = vec![
         (
             "the listing fails",
-            Box::new(|| host.update(|state| state["named_status"] = json!(500))),
+            Box::new(|| {
+                host.update(|state| state["named_status"] = json!({HISTORY_ARTIFACT: 500}))
+            }),
             Some(("", "could not list the budget-history artifacts")),
             false,
         ),
@@ -1460,4 +1474,877 @@ fn compact_artifacts_that_cannot_be_used_are_disclosed_and_the_rolling_file_is_r
             host.paths()
         );
     }
+}
+
+/// One base push: its commit's place on the branch, and the places of the earlier base
+/// commits it measured because the history it read lacked them.
+struct Push {
+    at: usize,
+    filled: Vec<usize>,
+}
+
+fn push(at: usize) -> Push {
+    Push {
+        at,
+        filled: Vec::new(),
+    }
+}
+
+/// A base branch, and what its pushes save. Push `at` is run `at + 1`, and saves results
+/// artifact `1001 + at` and, as a checkpoint, history artifact `3001 + at`.
+struct Branch<'a> {
+    host: &'a Host,
+    commits: Vec<Commit>,
+}
+
+impl<'a> Branch<'a> {
+    /// The first-parent line of `head`, as the action reads it from its checkout.
+    fn new(host: &'a Host, repository: &Repository, head: &str) -> Self {
+        let log = repository.git(&[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%H%x09%s%x09%an%x09%cI",
+            head,
+        ]);
+        let commits = log
+            .lines()
+            .map(|line| {
+                let [sha, subject, author, at] =
+                    line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+                let at = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+                Commit::new(sha, subject, author, at.into())
+            })
+            .collect();
+        Self { host, commits }
+    }
+
+    fn linear(host: &'a Host, repository: &Repository, length: usize) -> Self {
+        let heads: Vec<_> = (0..length).map(|_| repository.commit()).collect();
+        Self::new(host, repository, heads.last().unwrap())
+    }
+
+    fn sha(&self, at: usize) -> &str {
+        &self.commits[at].sha
+    }
+
+    /// What run `run` measured at commit `at`: figures whose text only correct rounding
+    /// reads back as they were.
+    fn measured(&self, at: usize, run: usize) -> MeasuredRun {
+        MeasuredRun::new(budget_run(self.sha(at), run as u64, 1, 40, |row| {
+            10.0 + (at as f64) / 7.0 + ((row * run) as f64).sqrt() / 3.0
+        }))
+    }
+
+    fn runs(&self, push: &Push) -> (MeasuredRun, Vec<MeasuredRun>) {
+        let run = push.at + 1;
+        let filled = push.filled.iter().map(|at| self.measured(*at, run));
+        (self.measured(push.at, run), filled.collect())
+    }
+
+    /// The compact file each of `pushes` would have saved, writing one every time.
+    fn per_push(&self, pushes: &[Push]) -> Vec<Vec<u8>> {
+        let mut previous: Option<HistoryPack> = None;
+        pushes
+            .iter()
+            .map(|push| {
+                let (own, mut runs) = self.runs(push);
+                runs.push(own);
+                let commits = &self.commits[..=push.at];
+                let pack = pack_append(previous.as_ref(), &runs, commits)
+                    .unwrap()
+                    .history;
+                let file = serde_json::to_vec(&pack).unwrap();
+                previous = Some(pack);
+                file
+            })
+            .collect()
+    }
+
+    fn entry(&self, push: &Push) -> Vec<u8> {
+        let (own, filled) = self.runs(push);
+        let own = serde_json::to_vec(&own).unwrap();
+        if filled.is_empty() {
+            return archive(&[(RUN_FILE, &own)]);
+        }
+        let update = HistoryUpdate::new(REPOSITORY, BASE_REF, self.sha(push.at), filled);
+        archive(&[
+            (RUN_FILE, &own),
+            (UPDATE_FILE, &serde_json::to_vec(&update).unwrap()),
+        ])
+    }
+
+    /// Record push `at`'s completed run, and `bytes` as its results artifact.
+    fn save_bytes(&self, at: usize, bytes: &[u8]) {
+        let run = at as u64 + 1;
+        self.host.add_run(run, self.sha(at), 1, run as u32);
+        self.host.upload(run, 1000 + run, ARTIFACT, bytes);
+    }
+
+    fn save(&self, pushes: &[Push]) {
+        for push in pushes {
+            self.save_bytes(push.at, &self.entry(push));
+        }
+    }
+
+    fn checkpoint(&self, at: usize, file: &[u8]) {
+        let saved = Saved {
+            name: HISTORY_ARTIFACT,
+            ..self.saved(3001 + at as u64, at)
+        };
+        self.host.save_named(&saved, &archive(&[(PACK_FILE, file)]));
+    }
+
+    /// A results entry claiming commit `at`, for a journey to make another run's.
+    fn saved(&self, id: u64, at: usize) -> Saved<'_> {
+        Saved {
+            id,
+            name: ARTIFACT,
+            run: at as u64 + 1,
+            branch: BASE_REF,
+            head: self.sha(at),
+            created_at: run_time(at as u64 * 60),
+            fork: false,
+            expired: false,
+        }
+    }
+
+    /// `count` pull requests' own entries, newer than every push's, each at its own commit.
+    fn save_pull_requests(&self, count: u64) {
+        for n in 0..count {
+            let head = format!("{:040x}", 0xabc000 + n);
+            let saved = Saved {
+                branch: "feature",
+                head: &head,
+                run: 5000 + n,
+                ..self.saved(7000 + n, 0)
+            };
+            self.host.save_named(&saved, b"never downloaded");
+        }
+    }
+}
+
+/// Read `branch`'s history at its newest commit with `flags`.
+fn fold(branch: &Branch<'_>, repository: &Repository, flags: &[&str]) -> HistoryAnswer {
+    let base = branch.commits.last().unwrap();
+    branch.host.clear_requests();
+    let output = branch.host.root.path().join("folded.json");
+    let answer = branch
+        .host
+        .fold_history(repository.path(), &base.sha, &output, flags);
+    assert_eq!(
+        answer.report["cost"]["rest_requests"].as_u64().unwrap() as usize,
+        branch.host.paths().len(),
+        "every request is counted: {}",
+        answer.report
+    );
+    answer
+}
+
+/// The results artifacts downloaded since the requests were cleared, in order.
+fn updates_downloaded(host: &Host) -> Vec<u64> {
+    host.paths()
+        .iter()
+        .filter_map(|path| {
+            let id = path
+                .strip_prefix("/repos/owner/repo/actions/artifacts/")?
+                .strip_suffix("/zip")?;
+            id.parse().ok()
+        })
+        .filter(|id| !(3000..4000).contains(id))
+        .collect()
+}
+
+#[track_caller]
+fn assert_folded(answer: &HistoryAnswer, file: &[u8], folded: usize) {
+    assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+    assert_eq!(answer.report["status"], "available", "{}", answer.report);
+    assert_eq!(answer.report["folded"], folded, "{}", answer.report);
+    assert_eq!(answer.report["past_fold_limit"], Value::Null);
+    assert!(
+        answer.bytes.as_deref() == Some(file),
+        "the output is not the per-push file: {}",
+        answer.report
+    );
+}
+
+/// The history is unavailable; its reason.
+#[track_caller]
+fn assert_unavailable(answer: &HistoryAnswer) -> &str {
+    assert_eq!(answer.code, Some(1), "{}", answer.report);
+    assert_eq!(answer.report["status"], "unavailable");
+    assert_eq!(answer.report["folded"], 0);
+    assert!(answer.bytes.is_none(), "no output file is written");
+    answer.report["reason"].as_str().unwrap()
+}
+
+const FLAGS: [&[&str]; 2] = [&[], &["--fold-all"]];
+
+#[test]
+fn a_checkpoint_and_the_pushes_after_it_fold_to_the_file_the_newest_push_would_have_saved() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    for _ in 0..4 {
+        repository.commit();
+    }
+    // A merged pull request: its own commit is on no first-parent line, and is not counted.
+    repository.git(&["checkout", "--quiet", "-b", "feature"]);
+    let merged = repository.commit();
+    repository.git(&["checkout", "--quiet", BASE_REF]);
+    repository.commit();
+    repository.git(&["merge", "--quiet", "--no-ff", "-m", "merge", "feature"]);
+    let branch = Branch::linear(&host, &repository, 2);
+    assert_eq!(branch.commits.len(), 8);
+    assert!(branch.commits.iter().all(|commit| commit.sha != merged));
+
+    // Commit 4's own job saved nothing, and push 5 measured it.
+    let filling = Push {
+        at: 5,
+        filled: vec![4],
+    };
+    let pushes = [
+        push(0),
+        push(1),
+        push(2),
+        push(3),
+        filling,
+        push(6),
+        push(7),
+    ];
+    let files = branch.per_push(&pushes);
+    branch.checkpoint(1, &files[1]);
+    branch.checkpoint(2, &files[2]);
+    branch.save(&pushes);
+
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[6], 4);
+        assert_conforms("history-pack", answer.history.as_ref().unwrap());
+        assert_eq!(
+            answer.report["checkpoint"],
+            json!({"run_id": "3", "head_sha": branch.sha(2), "artifact_id": "3003"})
+        );
+        assert_eq!(answer.report["commits_after_checkpoint"], 5);
+        assert_eq!(
+            answer.report["selected"],
+            json!({
+                "run_id": "8", "head_sha": branch.sha(7), "attempt": 1, "artifact_id": "1008",
+                "entries": 8, "file": PACK_FILE,
+            })
+        );
+        assert_eq!(answer.report["skipped"], json!([]));
+        assert_eq!(updates_downloaded(&host), [1004, 1006, 1007, 1008]);
+    }
+}
+
+#[test]
+fn past_the_fold_limit_nothing_is_downloaded_and_a_base_push_still_folds_every_update() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 6);
+    // Commit 3 has no update, so the commits after the checkpoint and the updates differ.
+    let pushes = [push(0), push(1), push(2), push(4), push(5)];
+    let files = branch.per_push(&pushes);
+    branch.checkpoint(1, &files[1]);
+    branch.save(&pushes);
+
+    let answer = fold(&branch, &repository, &["--fold-limit", "2"]);
+    let reason = assert_unavailable(&answer);
+    assert!(
+        reason.contains(&format!(
+            "4 base commits follow the newest checkpoint, {}",
+            branch.sha(1)
+        )),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("the next base push writes a checkpoint"),
+        "{reason}"
+    );
+    let past = &answer.report["past_fold_limit"];
+    assert_eq!(past["after_checkpoint"], 3);
+    assert_eq!(past["fold_limit"], 2);
+    assert_eq!(past["checkpoint"]["sha"], branch.sha(1));
+    let at = past["checkpoint"]["committed_at"].as_str().unwrap();
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(at).unwrap(),
+        branch.commits[1].committed_at
+    );
+    assert_eq!(answer.report["checkpoint"]["artifact_id"], "3002");
+    assert_eq!(answer.report["commits_after_checkpoint"], 4);
+    assert_eq!(updates_downloaded(&host), Vec::<u64>::new());
+
+    let at_limit = fold(&branch, &repository, &["--fold-limit", "3"]);
+    assert_folded(&at_limit, &files[4], 3);
+    let every = fold(&branch, &repository, &["--fold-all"]);
+    assert_folded(&every, &files[4], 3);
+}
+
+#[test]
+fn the_default_fold_limit_is_cores() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let limit = onebudgetspec_core::history::DEFAULT_FOLD_LIMIT as usize;
+    let branch = Branch::linear(&host, &repository, limit + 2);
+    let pushes: Vec<_> = (0..limit + 2).map(push).collect();
+    let files = branch.per_push(&pushes[..1]);
+    branch.checkpoint(0, &files[0]);
+    branch.save(&pushes);
+    let answer = fold(&branch, &repository, &[]);
+    assert_unavailable(&answer);
+    assert_eq!(answer.report["past_fold_limit"]["fold_limit"], limit);
+    assert_eq!(
+        answer.report["past_fold_limit"]["after_checkpoint"],
+        limit + 1
+    );
+}
+
+#[test]
+fn an_older_entry_on_an_earlier_page_does_not_end_discovery_and_a_missing_push_is_a_gap() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 7);
+    let pushes: Vec<_> = (0..7).map(push).collect();
+    let files = branch.per_push(&pushes);
+    branch.checkpoint(1, &files[1]);
+    branch.save(&pushes);
+    // Commit 0's run, rerun late: ids put its entry on the first page, ahead of every push
+    // after the checkpoint, which the pages after it hold.
+    host.upload(1, 9000, ARTIFACT, &branch.entry(&pushes[0]));
+    host.update(|state| state["page_size"] = json!(2));
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[6], 5);
+        assert_eq!(updates_downloaded(&host), [1003, 1004, 1005, 1006, 1007]);
+    }
+
+    // Commit 4's job saved nothing: the listing is read to its end, and it stays a gap.
+    host.update(|state| state["artifacts"]["5"] = json!([]));
+    let without: Vec<_> = [0, 1, 2, 3, 5, 6].map(push).into();
+    let files = branch.per_push(&without);
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[5], 4);
+        assert_eq!(answer.report["commits_after_checkpoint"], 5);
+        let pack: HistoryPack = serde_json::from_slice(answer.bytes.as_ref().unwrap()).unwrap();
+        assert!(
+            pack.runs()
+                .iter()
+                .all(|run| run.run.head_sha != branch.sha(4))
+        );
+    }
+}
+
+/// One entry a page, so the 50-page cap falls inside the updates; each read asks the host
+/// some fifty times, so the reads run side by side.
+#[test]
+fn a_listing_cut_short_at_the_page_cap_is_never_folded_with_or_without_a_checkpoint() {
+    let checkpointed = Repository::new();
+    let without = Repository::new();
+    let hosts = [0; 3].map(|_| Host::new(&"0".repeat(40)));
+    let branch = Branch::linear(&hosts[0], &checkpointed, 53);
+    let pushes: Vec<_> = (0..53).map(push).collect();
+    branch.checkpoint(0, &branch.per_push(&pushes[..1])[0]);
+    branch.save(&pushes);
+    let updates = Branch::linear(&hosts[1], &without, 2);
+    updates.save(&[push(0), push(1)]);
+    updates.save_pull_requests(51);
+    let fresh = Branch::new(&hosts[2], &without, updates.sha(1));
+    fresh.save_pull_requests(51);
+    for host in &hosts {
+        host.update(|state| state["page_size"] = json!(1));
+    }
+
+    let read = |branch: &Branch<'_>, checkout: &Path, flags: &[&str]| {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("folded.json");
+        let base = &branch.commits.last().unwrap().sha;
+        let answer = branch.host.fold_history(checkout, base, &output, flags);
+        let reason = assert_unavailable(&answer);
+        assert!(
+            reason.contains("the listing of budget-results artifacts is incomplete"),
+            "{reason}"
+        );
+        assert_eq!(answer.report["past_fold_limit"], Value::Null);
+        (reason.to_owned(), answer.report)
+    };
+    let (checkpointed, without) = (checkpointed.path(), without.path());
+    std::thread::scope(|scope| {
+        for flags in FLAGS {
+            let (branch, updates, fresh, read) = (&branch, &updates, &fresh, &read);
+            scope.spawn(move || {
+                let (reason, report) = read(branch, checkpointed, flags);
+                assert!(reason.contains(branch.sha(0)), "{reason}");
+                assert_eq!(report["checkpoint"]["artifact_id"], "3001");
+                assert_eq!(report["commits_after_checkpoint"], 52);
+            });
+            for branch in [updates, fresh] {
+                scope.spawn(move || {
+                    let (_, report) = read(branch, without, flags);
+                    assert_eq!(report["checkpoint"], Value::Null);
+                    assert_eq!(report["commits_after_checkpoint"], Value::Null);
+                });
+            }
+        }
+    });
+    assert_eq!(updates_downloaded(&hosts[0]), Vec::<u64>::new());
+    assert_eq!(updates_downloaded(&hosts[2]), Vec::<u64>::new());
+}
+
+#[test]
+fn an_update_that_is_not_this_branchs_own_push_is_refused_alone_and_named() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 15);
+    let good = [push(0), push(1), push(14)];
+    let files = branch.per_push(&good);
+    branch.checkpoint(0, &files[0]);
+    branch.save(&good);
+
+    // Entries no download is spent on: commits 2 to 5, and one off the base's history.
+    let entry = |at: usize| branch.entry(&push(at));
+    let off_base = repository.divergent_commit(branch.sha(3));
+    let expired = Saved {
+        expired: true,
+        ..branch.saved(8004, 4)
+    };
+    let fork = Saved {
+        fork: true,
+        ..branch.saved(8002, 2)
+    };
+    let other_branch = Saved {
+        branch: "release",
+        ..branch.saved(8003, 3)
+    };
+    let outside = Saved {
+        head: &off_base,
+        ..branch.saved(8006, 6)
+    };
+    host.save_named(&fork, &entry(2));
+    host.save_named(&other_branch, &entry(3));
+    host.save_named(&expired, &entry(4));
+    host.save_named(&outside, &entry(6));
+    host.save_named(&branch.saved(8005, 5), &entry(5));
+    host.update(|state| {
+        let listed = state["named"][ARTIFACT].as_array_mut().unwrap();
+        let large = listed.iter_mut().find(|entry| entry["id"] == 8005).unwrap();
+        large["size_in_bytes"] = json!(65 << 20);
+    });
+    // An ordinary pull request's entry never claimed to be an update.
+    branch.save_pull_requests(1);
+
+    let run = |at: usize| branch.runs(&push(at)).0;
+    let json_of = |run: &MeasuredRun| serde_json::to_vec(run).unwrap();
+    let with_update = |at: usize, change: &dyn Fn(&mut HistoryUpdate)| {
+        let mut update = HistoryUpdate::new(REPOSITORY, BASE_REF, branch.sha(at), Vec::new());
+        change(&mut update);
+        let update = serde_json::to_vec(&update).unwrap();
+        archive(&[(RUN_FILE, &json_of(&run(at))), (UPDATE_FILE, &update)])
+    };
+    let mut other_repository = run(7);
+    other_repository.run.repository = "other/repo".into();
+    let mut stranger = run(1);
+    stranger.run.head_sha = off_base.clone();
+    let downloaded: Vec<(usize, Vec<u8>, String)> = vec![
+        (
+            6,
+            entry(5),
+            format!("it names {} of owner/repo on main", branch.sha(5)),
+        ),
+        (
+            7,
+            archive(&[(RUN_FILE, &json_of(&other_repository))]),
+            "of other/repo on main".into(),
+        ),
+        (
+            8,
+            with_update(8, &|update| update.head_sha = branch.sha(7).into()),
+            format!(
+                "its {UPDATE_FILE} is not this push's: it names {}",
+                branch.sha(7)
+            ),
+        ),
+        (
+            9,
+            with_update(9, &|update| update.base_ref = "release".into()),
+            "of owner/repo on release".into(),
+        ),
+        (
+            10,
+            with_update(10, &|update| update.schema_version = 2),
+            "schema_version 2".into(),
+        ),
+        (
+            11,
+            with_update(11, &|update| update.filled = vec![stranger.clone()]),
+            "do not list".into(),
+        ),
+        (
+            12,
+            archive(&[("report.md", b"")]),
+            "has no budget-run.json".into(),
+        ),
+        (
+            13,
+            archive(&[(RUN_FILE, &json_of(&run(13))), (UPDATE_FILE, b"{}")]),
+            "is not a history update".into(),
+        ),
+    ];
+    for (at, bytes, _) in &downloaded {
+        branch.save_bytes(*at, bytes);
+    }
+
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[2], 2);
+        assert_eq!(answer.report["commits_after_checkpoint"], 14);
+        let mut refused: Vec<(&str, &str)> = vec![
+            (branch.sha(2), "its run is a fork's"),
+            (branch.sha(3), "its run is of another branch"),
+            (branch.sha(4), "its artifact has expired"),
+            (branch.sha(5), "over the 67108864 byte limit"),
+            (&off_base, "its commit is not in the history of base head"),
+        ];
+        refused.extend(
+            downloaded
+                .iter()
+                .map(|(at, _, why)| (branch.sha(*at), why.as_str())),
+        );
+        for (head, why) in &refused {
+            let reason = answer.reason_for("skipped", head);
+            assert!(reason.contains(why), "{why}: {reason}");
+        }
+        assert_eq!(
+            answer.disclosed("skipped").len(),
+            refused.len(),
+            "{}",
+            answer.report
+        );
+        assert_eq!(
+            updates_downloaded(&host),
+            [1002, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015]
+        );
+    }
+}
+
+/// The report of the release before folding, for a repository it saved: every member it had,
+/// with the ones added since holding nothing.
+#[track_caller]
+fn assert_reported_as_before(answer: &HistoryAnswer, mut before: Value) {
+    before["folded"] = json!(0);
+    before["past_fold_limit"] = Value::Null;
+    let mut report = answer.report.clone();
+    for added in ["checkpoint", "commits_after_checkpoint"] {
+        assert!(report.as_object_mut().unwrap().remove(added).is_some());
+    }
+    assert_eq!(report, before);
+}
+
+#[test]
+fn a_repository_of_an_earlier_release_reads_as_that_release_read_it() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 3);
+    let pushes = [push(0), push(1), push(2)];
+    let files = branch.per_push(&pushes);
+    for (at, file) in files.iter().enumerate() {
+        branch.checkpoint(at, file);
+    }
+    branch.save(&pushes);
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[2], 0);
+        assert_reported_as_before(
+            &answer,
+            json!({
+                "schema_version": 1, "status": "available",
+                "selected": {
+                    "run_id": "3", "head_sha": branch.sha(2), "attempt": 1,
+                    "artifact_id": "3003", "entries": 3, "file": PACK_FILE,
+                },
+                "skipped": [], "lost": [],
+                "cost": {"graphql_points": 0, "rest_requests": 2, "requests": [
+                    "repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
+                    "repos/owner/repo/actions/artifacts/3003/zip",
+                ]},
+            }),
+        );
+        assert_eq!(answer.report["checkpoint"]["artifact_id"], "3003");
+        assert_eq!(answer.report["commits_after_checkpoint"], 0);
+    }
+
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 2);
+    let own = |at: usize| branch.runs(&push(at)).0.run;
+    let first = carried_forward(None, own(0));
+    let second = carried_forward(Some(first.clone()), own(1));
+    branch.save_bytes(0, &rolling_archive(&first));
+    branch.save_bytes(1, &rolling_archive(&second));
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &serde_json::to_vec(&second).unwrap(), 0);
+        assert_reported_as_before(
+            &answer,
+            json!({
+                "schema_version": 1, "status": "available",
+                "selected": {
+                    "run_id": "2", "head_sha": branch.sha(1), "attempt": 1,
+                    "artifact_id": "1002", "entries": 2, "file": ROLLING_FILE,
+                },
+                "skipped": [], "lost": [],
+                "cost": {"graphql_points": 0, "rest_requests": 4, "requests": [
+                    "repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
+                    "repos/owner/repo/actions/workflows/42/runs?branch=main&event=push&status=completed&per_page=20",
+                    "repos/owner/repo/actions/runs/2/artifacts?per_page=100",
+                    "repos/owner/repo/actions/artifacts/1002/zip",
+                ]},
+            }),
+        );
+        assert_eq!(answer.report["checkpoint"], Value::Null);
+        assert_eq!(answer.report["commits_after_checkpoint"], Value::Null);
+    }
+}
+
+#[test]
+fn a_fold_limit_that_folds_nothing_or_contradicts_fold_all_is_refused_before_any_request() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let head = repository.commit();
+    let output = host.root.path().join("kept.json");
+    std::fs::write(&output, "kept").unwrap();
+    for flags in [
+        &["--fold-limit", "0"][..],
+        &["--fold-limit", "few"],
+        &["--fold-limit", "1.5"],
+        &["--fold-limit", "5", "--fold-all"],
+    ] {
+        let run = host
+            .command(support::plugin())
+            .current_dir(repository.path())
+            .args(["history", "--repo", REPOSITORY, "--base-ref", BASE_REF])
+            .args(["--base-sha", &head, "--workflow", "42"])
+            .args(["--artifact-name", ARTIFACT, "--output"])
+            .arg(&output)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2), "{flags:?}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("--fold-limit"));
+        assert!(run.stdout.is_empty());
+    }
+    assert_eq!(host.paths(), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "kept");
+}
+
+#[test]
+fn a_fresh_repository_is_empty_and_its_pushes_fold_from_no_checkpoint() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 5);
+    // Pull requests save results before any base push does.
+    branch.save_pull_requests(2);
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_eq!(answer.code, Some(0), "{}", answer.stderr);
+        assert_eq!(answer.stderr, "");
+        assert_eq!(answer.report["status"], "empty");
+        let reason = answer.report["reason"].as_str().unwrap();
+        assert!(reason.contains("no history exists yet"), "{reason}");
+        assert!(answer.bytes.is_none());
+        assert_eq!(answer.report["folded"], 0);
+        for absent in ["checkpoint", "commits_after_checkpoint", "past_fold_limit"] {
+            assert_eq!(answer.report.get(absent), Some(&Value::Null), "{absent}");
+        }
+    }
+
+    let filling = Push {
+        at: 3,
+        filled: vec![2],
+    };
+    let pushes = [push(0), push(1), filling, push(4)];
+    let files = branch.per_push(&pushes);
+    branch.save(&pushes);
+    // Commit 1's run, rerun: its newest entry stands for it, once.
+    host.save_named(
+        &Saved {
+            created_at: "2026-12-01T00:00:00Z".into(),
+            ..branch.saved(8001, 1)
+        },
+        &branch.entry(&pushes[1]),
+    );
+    for flags in [&["--fold-limit", "4"][..], &["--fold-all"]] {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[3], 4);
+        assert_eq!(answer.report["checkpoint"], Value::Null);
+        assert_eq!(answer.report["commits_after_checkpoint"], Value::Null);
+        assert_eq!(answer.report["selected"]["artifact_id"], "1005");
+        assert_eq!(answer.report["selected"]["head_sha"], branch.sha(4));
+        assert_eq!(answer.disclosed("skipped"), Vec::<String>::new());
+        let mut downloaded = updates_downloaded(&host);
+        downloaded.sort_unstable();
+        assert_eq!(downloaded, [1001, 1004, 1005, 8001], "each once");
+    }
+
+    let answer = fold(&branch, &repository, &["--fold-limit", "3"]);
+    let reason = assert_unavailable(&answer);
+    assert!(
+        reason.contains("4 base commits have saved results and there is no checkpoint"),
+        "{reason}"
+    );
+    assert_eq!(
+        answer.report["past_fold_limit"],
+        json!({"after_checkpoint": 4, "fold_limit": 3, "checkpoint": null})
+    );
+    assert_eq!(answer.report["checkpoint"], Value::Null);
+}
+
+#[test]
+fn a_repository_whose_every_entry_is_refused_is_unavailable_until_its_next_push() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 1);
+    branch.save_bytes(0, &archive(&[(RUN_FILE, b"{}")]));
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        let reason = assert_unavailable(&answer);
+        assert!(reason.contains("see skipped"), "{reason}");
+        assert!(reason.contains("could be used"), "{reason}");
+        assert!(
+            answer
+                .disclosed("skipped")
+                .iter()
+                .all(|head| head == branch.sha(0))
+        );
+    }
+
+    // The next push saves its own valid entry, which its successor folds from no checkpoint;
+    // that successor then saves the first checkpoint, and is read from it.
+    let branch = {
+        repository.commit();
+        let head = repository.commit();
+        Branch::new(&host, &repository, &head)
+    };
+    let pushes = [push(1), push(2)];
+    let files = branch.per_push(&pushes);
+    branch.save(&pushes[..1]);
+    let answer = fold(&branch, &repository, &["--fold-all"]);
+    assert_folded(&answer, &files[0], 1);
+    assert_eq!(answer.report["checkpoint"], Value::Null);
+
+    let read: HistoryPack = serde_json::from_slice(answer.bytes.as_ref().unwrap()).unwrap();
+    let own = branch.runs(&pushes[1]).0;
+    let written = pack_append(Some(&read), &[own], &branch.commits).unwrap();
+    let written = serde_json::to_vec(&written.history).unwrap();
+    assert!(written == files[1]);
+    branch.save(&pushes[1..]);
+    branch.checkpoint(2, &written);
+    let answer = fold(&branch, &repository, &[]);
+    assert_folded(&answer, &files[1], 0);
+    assert_eq!(answer.report["checkpoint"]["artifact_id"], "3003");
+}
+
+#[test]
+fn a_failed_download_leaves_the_history_unavailable_rather_than_folded_in_part() {
+    for checkpointed in [true, false] {
+        let repository = Repository::new();
+        let host = Host::new(&"0".repeat(40));
+        let branch = Branch::linear(&host, &repository, 5);
+        let pushes: Vec<_> = (0..5).map(push).collect();
+        if checkpointed {
+            branch.checkpoint(0, &branch.per_push(&pushes[..1])[0]);
+        }
+        branch.save(&pushes[1..]);
+        host.update(|state| state["gone"] = json!([1003]));
+        for flags in FLAGS {
+            let answer = fold(&branch, &repository, flags);
+            let reason = assert_unavailable(&answer);
+            assert!(reason.contains("artifact 1003"), "{reason}");
+            assert!(reason.contains("could not download"), "{reason}");
+            assert_eq!(answer.report["past_fold_limit"], Value::Null);
+            let expected = checkpointed.then_some(4);
+            assert_eq!(answer.report["commits_after_checkpoint"], json!(expected));
+            let downloaded = updates_downloaded(&host);
+            assert!(downloaded.contains(&1002), "{downloaded:?}");
+            assert_eq!(downloaded.last(), Some(&1003), "{downloaded:?}");
+        }
+    }
+}
+
+/// Folding from no checkpoint is only for a repository known to have none: an unanswered
+/// question about a checkpoint or a rolling file leaves the history unavailable.
+#[test]
+fn an_unanswered_lookup_is_never_taken_for_no_history() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 3);
+    let pushes = [push(0), push(1), push(2)];
+    branch.save(&pushes);
+    type Case<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a str);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "the checkpoint listing fails",
+            Box::new(|| {
+                host.update(|state| state["named_status"] = json!({HISTORY_ARTIFACT: 500}))
+            }),
+            "could not list the budget-history artifacts",
+        ),
+        (
+            "the checkpoint's download fails",
+            Box::new(|| {
+                branch.checkpoint(1, b"unread");
+                host.update(|state| state["gone"] = json!([3002]));
+            }),
+            "budget-history.json was refused: could not download its artifact",
+        ),
+        (
+            "a checkpoint may be on an older page",
+            Box::new(|| {
+                for id in [6001, 6002] {
+                    let decoy = Saved {
+                        name: HISTORY_ARTIFACT,
+                        branch: "feature",
+                        ..branch.saved(id, 0)
+                    };
+                    host.save_named(&decoy, b"never downloaded");
+                }
+                host.update(|state| state["page_size"] = json!(1));
+            }),
+            "older pages were not read",
+        ),
+        (
+            "a rolling file may be in an entry that was not read",
+            Box::new(|| host.update(|state| state["gone"] = json!([1003]))),
+            "whether base run 3 saved one is unknown: could not download its artifact",
+        ),
+    ];
+    for (name, arrange, why) in cases {
+        host.update(|state| {
+            state["named"] = json!({});
+            state["named_status"] = json!({});
+            state["gone"] = json!([]);
+            state["page_size"] = Value::Null;
+        });
+        arrange();
+        for flags in FLAGS {
+            let answer = fold(&branch, &repository, flags);
+            let reason = assert_unavailable(&answer);
+            assert!(reason.contains(why), "{name}: {reason}");
+            assert_eq!(answer.report["checkpoint"], Value::Null, "{name}");
+        }
+    }
+
+    // With the checkpoint read, a listing of its updates that fails is no gap either.
+    host.update(|state| {
+        state["gone"] = json!([]);
+        state["named_status"] = json!({ARTIFACT: 500});
+    });
+    branch.checkpoint(0, &branch.per_push(&pushes[..1])[0]);
+    let answer = fold(&branch, &repository, &[]);
+    let reason = assert_unavailable(&answer);
+    assert!(
+        reason.contains("could not list the budget-results artifacts"),
+        "{reason}"
+    );
+    assert_eq!(answer.report["commits_after_checkpoint"], 2);
 }
