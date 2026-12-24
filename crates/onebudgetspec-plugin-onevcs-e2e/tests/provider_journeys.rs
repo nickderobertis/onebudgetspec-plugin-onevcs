@@ -18,6 +18,7 @@ use onebudgetspec_core::history::{
 };
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
+use support::recorded::RecordedProvider;
 use support::twin::{Twin, results_id, rolling_id};
 use support::{
     HISTORY_ARTIFACT, Host, PACK_FILE, ROLLING_FILE, Repository, Saved, archive, assert_conforms,
@@ -1135,18 +1136,14 @@ fn entries_reads_no_more_pages_than_the_newest_it_is_asked_for_and_says_what_it_
     assert!(refusal(&host, &none).contains("not a provider protocol request"));
 }
 
-/// Core's store over the provider program at `provider`, as the explorer reads `host`, keeping
-/// what it reads in `cache`.
-fn store(host: &Host, provider: &Path, cache: &Path) -> Store {
-    let command = host.through_gh(provider);
-    let mut program = vec!["env".to_owned(), "-i".to_owned()];
-    for (name, value) in command.get_envs() {
-        let value = value.unwrap_or_default().to_str().unwrap();
-        program.push(format!("{}={value}", name.to_str().unwrap()));
-    }
-    program.push(provider.to_str().unwrap().to_owned());
-    let program = ProgramProvider::new(Program::new(program).unwrap());
-    Store::new(program, HostCache::new(cache))
+/// Core's store over the provider `program`, keeping what it reads in `cache`.
+fn store(program: Program, cache: &Path) -> Store {
+    Store::new(ProgramProvider::new(program), HostCache::new(cache))
+}
+
+/// The built provider over `host`, as the explorer runs it.
+fn built(host: &Host) -> Program {
+    Program::new(host.provider_command(&support::provider())).unwrap()
 }
 
 /// Every history document of `slug` in `store` after a look at the host, less the times it was
@@ -1233,13 +1230,18 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
     let list = |status: u16| format!("{status} {}", listing(SLUG, ROLLING_ARTIFACT));
     let warm = tempfile::tempdir().unwrap();
     let read = |cache: &Path| {
-        let store = store(&twin.rolling, &support::provider(), cache);
+        let store = store(built(&twin.rolling), cache);
         answers(&twin.rolling, &store, SLUG)
     };
-    // The same runs as an earlier release saved them, read through its provider.
-    let before = || {
+    // The same runs as an earlier release saved them, read through its provider once push `at`
+    // was the newest.
+    let recorded = RecordedProvider::new("rolling-repository");
+    let before = |at: usize| {
         let cache = tempfile::tempdir().unwrap();
-        let store = store(&twin.earlier, &support::reference_provider(), cache.path());
+        let store = store(
+            recorded.program(&twin.earlier, &format!("push {at}")),
+            cache.path(),
+        );
         answers(&twin.earlier, &store, SLUG).0
     };
     for at in 0..118 {
@@ -1258,7 +1260,7 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
             download(SLUG, checkpoint)
         ]
     );
-    assert!(answered == before(), "a cold read");
+    assert!(answered == before(117), "a cold read");
     assert!(answered[0].contains("budget-000"), "{}", answered[0]);
 
     // Nothing new: that page alone, which the host does not charge for.
@@ -1271,13 +1273,13 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
         let newest = push(at);
         let (answered, requests) = read(warm.path());
         assert_eq!(requests, [list(200), download(SLUG, newest)], "push {at}");
-        assert!(answered == before(), "a warm read of push {at}");
+        assert!(answered == before(at), "a warm read of push {at}");
         if at == 119 {
             let cold = tempfile::tempdir().unwrap();
             let (answered, requests) = read(cold.path());
             assert_eq!(requests, [list(200), download(SLUG, newest)]);
             assert!(
-                answered == before(),
+                answered == before(at),
                 "a cold read of a push's own checkpoint"
             );
         }
@@ -1287,7 +1289,7 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
     let newest = push(121);
     twin.rolling.lose_artifact(SLUG, newest);
     let cold = tempfile::tempdir().unwrap();
-    let store = store(&twin.rolling, &support::provider(), cold.path());
+    let store = store(built(&twin.rolling), cold.path());
     let error = history::refresh(&store, &[Unit::new(SLUG)]).unwrap_err();
     assert!(
         error

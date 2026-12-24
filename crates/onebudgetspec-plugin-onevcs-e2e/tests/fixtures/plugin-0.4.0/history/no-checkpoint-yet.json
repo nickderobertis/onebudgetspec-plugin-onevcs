@@ -1,0 +1,38 @@
+[
+  {
+    "code": 0,
+    "output": "{\"schema_version\":1,\"repository\":\"owner/repo\",\"base_ref\":\"main\",\"commits\":[{\"sha\":\"1244d70ab8179a7b2deced1549cacb898bc9a80f\",\"summary\":\"commit 1\",\"author\":\"fixture\",\"committed_at\":\"2026-11-01T00:00:00Z\"},{\"sha\":\"e56e0bb13f520154ee7f23d2a078fbcea620a2ef\",\"summary\":\"commit 2\",\"author\":\"fixture\",\"committed_at\":\"2026-11-01T00:01:00Z\"},{\"sha\":\"6b27e845bb7e31b5664b4f440160aa4de8ecf150\",\"summary\":\"commit 3\",\"author\":\"fixture\",\"committed_at\":\"2026-11-01T00:02:00Z\"}],\"budgets\":[{\"id\":\"budget-000\",\"file\":\"budgets.yaml\",\"description\":null,\"labels\":[\"report\"],\"measure\":\"reported\",\"command\":[\"node\",\"measure.js\"],\"unit\":\"ms\",\"direction\":\"max\",\"threshold\":100.0,\"timeout_seconds\":null},{\"id\":\"budget-001\",\"file\":\"budgets.yaml\",\"description\":null,\"labels\":[\"report\"],\"measure\":\"reported\",\"command\":[\"node\",\"measure.js\"],\"unit\":\"ms\",\"direction\":\"max\",\"threshold\":100.0,\"timeout_seconds\":null},{\"id\":\"budget-002\",\"file\":\"budgets.yaml\",\"description\":null,\"labels\":[\"report\"],\"measure\":\"reported\",\"command\":[\"node\",\"measure.js\"],\"unit\":\"ms\",\"direction\":\"max\",\"threshold\":100.0,\"timeout_seconds\":null}],\"catalogs\":[[0,1,2]],\"reasons\":[],\"links\":[],\"carried\":[],\"earlier\":[],\"runs\":[{\"commit\":0,\"run_id\":\"1\",\"run_url\":\"https://github.com/owner/repo/actions/runs/1\",\"attempt\":1,\"completed_at\":\"2026-11-01T00:00:12Z\",\"catalog\":0,\"results\":[[0,10.0,2000000000,1000000000],[1,10.333333333333334,2000000000,1000000000],[2,10.471404520791031,2000000000,1000000000]],\"unavailable\":[]},{\"commit\":1,\"run_id\":\"3\",\"run_url\":\"https://github.com/owner/repo/actions/runs/3\",\"attempt\":1,\"completed_at\":\"2026-11-01T00:00:32Z\",\"catalog\":0,\"results\":[[0,10.142857142857142,2000000000,1000000000],[1,10.476190476190476,2000000000,1000000000],[2,10.614261663648174,2000000000,1000000000]],\"unavailable\":[]},{\"commit\":2,\"run_id\":\"3\",\"run_url\":\"https://github.com/owner/repo/actions/runs/3\",\"attempt\":1,\"completed_at\":\"2026-11-01T00:00:32Z\",\"catalog\":0,\"results\":[[0,10.285714285714286,2000000000,1000000000],[1,10.61904761904762,2000000000,1000000000],[2,10.757118806505318,2000000000,1000000000]],\"unavailable\":[]}]}",
+    "report": {
+      "checkpoint": null,
+      "commits_after_checkpoint": null,
+      "cost": {
+        "graphql_points": 0,
+        "requests": [
+          "repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
+          "repos/owner/repo/actions/workflows/42/runs?branch=main&event=push&status=completed&per_page=20",
+          "repos/owner/repo/actions/runs/3/artifacts?per_page=100",
+          "repos/owner/repo/actions/runs/1/artifacts?per_page=100",
+          "repos/owner/repo/actions/artifacts?name=budget-results&per_page=100",
+          "repos/owner/repo/actions/artifacts/10/zip",
+          "repos/owner/repo/actions/artifacts/30/zip"
+        ],
+        "rest_requests": 7
+      },
+      "folded": 2,
+      "lost": [],
+      "past_fold_limit": null,
+      "schema_version": 1,
+      "selected": {
+        "artifact_id": "30",
+        "attempt": 1,
+        "entries": 3,
+        "file": "budget-history.json",
+        "head_sha": "6b27e845bb7e31b5664b4f440160aa4de8ecf150",
+        "run_id": "3"
+      },
+      "skipped": [],
+      "status": "available"
+    },
+    "stderr": ""
+  }
+]

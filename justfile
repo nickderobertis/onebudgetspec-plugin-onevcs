@@ -76,6 +76,14 @@ record-github-wire:
         --actions-change https://github.com/nickderobertis/onetaskgraph/pull/3904 \
         --person-change https://github.com/nickderobertis/onetaskgraph/pull/3559
 
+# Re-record what the published plugin 0.4.0 answers over the e2e journeys' runs, which this
+# build is held to; crates.io serves the release.
+record-plugin-0-4-0:
+    cargo install onebudgetspec-plugin-onevcs --version 0.4.0 --locked --quiet --root target/plugin-0.4.0
+    cargo build --locked -p onebudgetspec-plugin-onevcs
+    RECORD_PLUGIN_0_4_0="$PWD/target/plugin-0.4.0/bin" cargo test --locked -p onebudgetspec-plugin-onevcs-e2e \
+        --test history_journeys --test provider_journeys
+
 # Upgrade every ecosystem's dependencies, then re-run the whole gate on the result.
 upgrade:
     bun update --latest

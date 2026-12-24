@@ -3,6 +3,7 @@
     dead_code,
     reason = "each journey binary compiles this whole module and uses its own part of it"
 )]
+pub mod recorded;
 pub mod twin;
 
 use std::{
@@ -41,12 +42,16 @@ fn executable(variable: &str, otherwise: impl FnOnce() -> PathBuf) -> PathBuf {
         return otherwise();
     };
     let path = PathBuf::from(named);
+    assert_executable(variable, &path);
+    path
+}
+
+fn assert_executable(variable: &str, path: &Path) {
     assert!(
-        path.is_absolute() && is_executable(&path),
-        "{variable} must be the absolute path of an executable file, not {}",
+        path.is_absolute() && is_executable(path),
+        "{variable} must lead to an executable file by an absolute path, not {}",
         path.display()
     );
-    path
 }
 
 #[cfg(unix)]
@@ -72,18 +77,6 @@ pub fn provider() -> PathBuf {
     executable("PROVIDER_BIN", || {
         workspace().join("target/debug/onebudgetspec-provider")
     })
-}
-
-/// The plugin whose read of a [`twin::Twin`]'s earlier host is the reference: the installed
-/// 0.4.0 where `PLUGIN_0_4_0_BIN` names it, else this build, whose read of a repository with no
-/// rolling entry every other history journey holds to that release's.
-pub fn reference_plugin() -> PathBuf {
-    executable("PLUGIN_0_4_0_BIN", plugin)
-}
-
-/// [`reference_plugin`]'s provider, by `PROVIDER_0_4_0_BIN`.
-pub fn reference_provider() -> PathBuf {
-    executable("PROVIDER_0_4_0_BIN", provider)
 }
 
 /// One artifact of a stand-in repository as GitHub's repository-wide listing gives it: the
@@ -236,6 +229,18 @@ impl Host {
             home,
             root,
         }
+    }
+
+    /// The provider at `provider` over this host through the real `gh`, as a command line whole
+    /// in itself.
+    pub fn provider_command(&self, provider: &Path) -> Vec<String> {
+        let mut program = vec!["env".to_owned(), "-i".to_owned()];
+        for (name, value) in self.through_gh(provider).get_envs() {
+            let value = value.unwrap_or_default().to_str().unwrap();
+            program.push(format!("{}={value}", name.to_str().unwrap()));
+        }
+        program.push(provider.to_str().unwrap().to_owned());
+        program
     }
 
     fn program() -> PathBuf {
@@ -711,6 +716,14 @@ impl Repository {
     }
 
     pub fn git(&self, args: &[&str]) -> String {
+        self.git_dated(args, None)
+    }
+
+    /// `git args`, whose commit is dated `at` where that is given.
+    fn git_dated(&self, args: &[&str], at: Option<&str>) -> String {
+        let dates = at
+            .into_iter()
+            .flat_map(|at| [("GIT_AUTHOR_DATE", at), ("GIT_COMMITTER_DATE", at)]);
         let output = Command::new("git")
             .current_dir(self.path())
             .args([
@@ -720,6 +733,10 @@ impl Repository {
                 "user.email=fixture@example.test",
             ])
             .args(args)
+            .envs(dates)
+            // A developer's own settings, signing among them, would change what is committed.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -727,9 +744,20 @@ impl Repository {
     }
 
     pub fn commit(&self) -> String {
+        self.commit_dated(None)
+    }
+
+    /// A commit with the same SHA wherever and whenever the journey runs, for a recorded
+    /// answer to name.
+    pub fn reproducible_commit(&self) -> String {
+        let at = run_time(u64::from(self.made.get()) * 60);
+        self.commit_dated(Some(&at))
+    }
+
+    fn commit_dated(&self, at: Option<&str>) -> String {
         self.made.set(self.made.get() + 1);
         let message = format!("commit {}", self.made.get());
-        self.git(&["commit", "--quiet", "--allow-empty", "-m", &message]);
+        self.git_dated(&["commit", "--quiet", "--allow-empty", "-m", &message], at);
         self.git(&["rev-parse", "HEAD"])
     }
 

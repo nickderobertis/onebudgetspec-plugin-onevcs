@@ -10,6 +10,7 @@ use onebudgetspec_core::history::{
 };
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
+use support::recorded::RecordedReads;
 use support::twin::{Twin, results_id, rolling_id};
 use support::{
     ARTIFACT, BASE_REF, HISTORY_ARTIFACT, HistoryAnswer, Host, PACK_FILE, REPOSITORY, ROLLING_FILE,
@@ -2612,21 +2613,24 @@ struct Line {
     repository: Repository,
     twin: Twin,
     commits: Vec<Commit>,
+    recorded: RecordedReads,
 }
 
 impl Line {
-    fn new(every: u32) -> Self {
+    /// A line whose reads by 0.4.0 are recorded as `name`.
+    fn new(name: &str, every: u32) -> Self {
         Self {
             repository: Repository::new(),
             twin: Twin::new(every, Host::save_named),
             commits: Vec::new(),
+            recorded: RecordedReads::new(name),
         }
     }
 
     /// Add `count` commits, whose jobs have saved nothing yet.
     fn commit(&mut self, count: usize) {
         for _ in 0..count {
-            self.repository.commit();
+            self.repository.reproducible_commit();
         }
         self.commits = first_parents(&self.repository, "HEAD");
     }
@@ -2677,18 +2681,27 @@ impl Line {
         newest
     }
 
-    /// The rolling host's history at commit `at` as this build reads it, and the earlier
-    /// host's as plugin 0.4.0 does.
+    /// The history of `host` at commit `at`, as `plugin` reads it.
+    fn read_by(&self, plugin: &Path, host: &Host, at: usize, flags: &[&str]) -> HistoryAnswer {
+        host.clear_requests();
+        let output = host.root.path().join("read.json");
+        host.history_of(plugin, self.repository.path(), self.sha(at), &output, flags)
+    }
+
+    /// The rolling host's history at commit `at` as this build reads it.
+    fn read_rolling(&self, at: usize, flags: &[&str]) -> HistoryAnswer {
+        self.read_by(&support::plugin(), &self.twin.rolling, at, flags)
+    }
+
+    /// [`Self::read_rolling`], and the earlier host's history as plugin 0.4.0 read it, which
+    /// this build must still read alike.
+    #[track_caller]
     fn read(&self, at: usize, flags: &[&str]) -> (HistoryAnswer, HistoryAnswer) {
-        let read = |host: &Host, plugin: &Path| {
-            host.clear_requests();
-            let output = host.root.path().join("read.json");
-            host.history_of(plugin, self.repository.path(), self.sha(at), &output, flags)
-        };
-        (
-            read(&self.twin.rolling, &support::plugin()),
-            read(&self.twin.earlier, &support::reference_plugin()),
-        )
+        let earlier = |plugin: &Path| self.read_by(plugin, &self.twin.earlier, at, flags);
+        let before = self.recorded.next(earlier);
+        let still = earlier(&support::plugin());
+        assert_same(&still, &still.report, &before);
+        (self.read_rolling(at, flags), before)
     }
 
     /// Hold a read at commit `at` to be served by rolling entry `newest`: 0.4.0's file and
@@ -2768,7 +2781,7 @@ fn served(newest: u64, checkpoint: Option<u64>) -> Vec<String> {
 
 #[test]
 fn more_pushes_than_a_page_are_read_from_one_listing_the_newest_entry_and_its_checkpoint() {
-    let mut line = Line::new(20);
+    let mut line = Line::new("more-pushes-than-a-page", 20);
     let newest = line.pushed(105);
     // Runs 20, 40, 60, 80 and 100 wrote a checkpoint.
     let checkpoint = rolling_id(100);
@@ -2806,7 +2819,7 @@ fn more_pushes_than_a_page_are_read_from_one_listing_the_newest_entry_and_its_ch
 /// lists far enough to say so and starts from the one before it.
 #[test]
 fn a_checkpoint_past_the_newest_page_is_read_by_name_or_found_gone() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("checkpoint-past-the-page", 4);
     let newest = line.pushed(11);
     line.twin.rolling.serve_pages_of(2);
     line.assert_served(10, newest, Some(rolling_id(8)));
@@ -2823,7 +2836,7 @@ fn a_checkpoint_past_the_newest_page_is_read_by_name_or_found_gone() {
 
 #[test]
 fn a_branch_with_no_checkpoint_yet_is_read_from_its_newest_entry_alone() {
-    let mut line = Line::new(20);
+    let mut line = Line::new("no-checkpoint-yet", 20);
     line.commit(3);
     line.push(0);
     // Commit 1's own job saved nothing, and push 2 measured it.
@@ -2853,7 +2866,7 @@ fn a_schema_1_newest_entry_is_read_past_as_0_4_0_reads_the_same_runs() {
         let saved = Twin::saved(rolling_id(7), ROLLING_ARTIFACT, 7, line.sha(6));
         line.twin.rolling.save_named(&saved, &entry);
     };
-    let mut line = Line::new(4);
+    let mut line = Line::new("schema-1-newest", 4);
     line.pushed(6);
     push_schema_1(&mut line);
     let read = line.assert_whole(6);
@@ -2868,7 +2881,7 @@ fn a_schema_1_newest_entry_is_read_past_as_0_4_0_reads_the_same_runs() {
     );
 
     // Only that entry, beside a compact history an earlier release saved.
-    let mut line = Line::new(4);
+    let mut line = Line::new("schema-1-beside-compact", 4);
     line.commit(6);
     for at in 0..6 {
         let run = line.measured(at, at as u64 + 1);
@@ -2889,7 +2902,7 @@ fn raced_pushes_are_read_whole_until_the_next_one_takes_both_in() {
     // How many pushes the race follows, and whose checkpoint the push after it names: in the
     // second race the later push writes that checkpoint itself.
     for (before, checkpoint) in [(4, 4), (6, 8)] {
-        let mut line = Line::new(4);
+        let mut line = Line::new(&format!("raced-after-{before}"), 4);
         line.pushed(before);
         line.commit(2);
         let raced: Vec<_> = [before, before + 1]
@@ -2911,7 +2924,7 @@ fn raced_pushes_are_read_whole_until_the_next_one_takes_both_in() {
 
 #[test]
 fn a_force_pushed_branch_names_what_it_abandoned_and_folds_none_of_it() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("force-pushed", 4);
     line.pushed(7);
     let checkpoint = rolling_id(4);
     let abandoned = line.abandon(2);
@@ -2929,7 +2942,7 @@ fn a_force_pushed_branch_names_what_it_abandoned_and_folds_none_of_it() {
 /// does and folds the branch's own pushes.
 #[test]
 fn a_checkpoint_a_force_push_abandoned_is_never_read_as_the_branchs_own() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("abandoned-checkpoint", 4);
     line.pushed(9);
     let abandoned = line.abandon(2);
     let (read, before) = line.read(6, &[]);
@@ -2967,7 +2980,7 @@ fn a_checkpoint_a_force_push_abandoned_is_never_read_as_the_branchs_own() {
 /// nothing is not known of until the next push saves its update.
 #[test]
 fn an_unsaved_newest_commit_is_missing_until_the_next_push_saves_its_update() {
-    let mut line = Line::new(20);
+    let mut line = Line::new("unsaved-newest", 20);
     let newest = line.pushed(22);
     line.commit(1);
     let (read, before) = line.read(22, &[]);
@@ -2994,7 +3007,7 @@ fn an_unsaved_newest_commit_is_missing_until_the_next_push_saves_its_update() {
 /// every one 0.4.0 does.
 #[test]
 fn a_served_read_names_what_the_rolling_listing_shows_and_a_whole_one_all_0_4_0_does() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("refused-entries", 4);
     let newest = line.pushed(6);
     let stranger = "f".repeat(40);
     for host in line.twin.hosts() {
@@ -3053,7 +3066,7 @@ fn a_served_read_names_what_the_rolling_listing_shows_and_a_whole_one_all_0_4_0_
 /// history is read whole, as 0.4.0 names it, until a checkpoint takes the gap in.
 #[test]
 fn a_push_whose_results_no_history_holds_is_named_with_its_run_and_left_a_gap() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("results-not-held", 4);
     line.pushed(5);
     line.commit(1);
     line.twin.save_broken_results(&line.measured(5, 6));
@@ -3077,7 +3090,7 @@ fn a_push_whose_results_no_history_holds_is_named_with_its_run_and_left_a_gap() 
 /// has the host's own.
 #[test]
 fn a_push_stating_no_host_run_id_is_read_whole_and_named_by_the_hosts() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("no-host-run-id", 4);
     line.pushed(5);
     line.commit(1);
     let mut run = line.measured(5, 6);
@@ -3093,7 +3106,7 @@ fn a_push_stating_no_host_run_id_is_read_whole_and_named_by_the_hosts() {
 /// past.
 #[test]
 fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("unusable-entries", 4);
     let newest = line.pushed(6);
     let checkpoint = rolling_id(4);
     let rolling = &line.twin.rolling;
@@ -3110,7 +3123,7 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
     ] {
         rolling.lose_artifact(REPOSITORY, gone);
         for flags in FLAGS {
-            let (read, _) = line.read(5, flags);
+            let read = line.read_rolling(5, flags);
             let reason = assert_unavailable(&read);
             assert!(reason.contains(why), "{reason}");
             let asked = rolling.paths();
@@ -3121,7 +3134,7 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
     }
 
     rolling.fail_listing(ROLLING_ARTIFACT, 500);
-    let (read, _) = line.read(5, &[]);
+    let read = line.read_rolling(5, &[]);
     let reason = assert_unavailable(&read);
     assert!(
         reason.contains("could not list the budget-history-rolling artifacts"),
@@ -3153,7 +3166,7 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
 /// nothing, so no journey passes over a condition it never made.
 #[test]
 fn a_malformed_setup_is_refused_and_leaves_the_host_as_it_was() {
-    let mut line = Line::new(4);
+    let mut line = Line::new("malformed-setup", 4);
     let newest = line.pushed(2);
     let rolling = &line.twin.rolling;
     let before = rolling.state();
