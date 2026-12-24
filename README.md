@@ -66,7 +66,7 @@ program links the same thing as `onebudgetspec_plugin_onevcs::OnevcsProvider`, w
 | Operation | Answered from |
 | --- | --- |
 | `workspace` | onevcs's reads of the checkout: the repository its origin names, its commit, branch and cleanliness |
-| `entries` | `onevcs::host_query::named_artifacts`: each artifact's id is its `key` and its run's branch its `ref`, in the host's listing order (by id, not always by creation time); nothing is sorted or stopped by time. An artifact whose run came from a fork is left out, whatever its branch is called |
+| `entries` | `onevcs::host_query::named_artifacts`: each artifact's id is its `key` and its run's branch its `ref`, in the host's listing order (by id, not always by creation time); nothing is sorted or stopped by time. With `newest`, at most that many of the newest, from no more pages than they fill, and `complete: false` where any is left out. An artifact whose run came from a fork is left out, whatever its branch is called |
 | `entry` | one artifact downloaded, its JSON files written into the directory asked; an archive or member over 64 MB, or any member whose name is not a plain file name, refuses the whole entry |
 | `commits` | `onevcs::host_query::commits`, or `onevcs::history::commit_facts` from the checkout when a directory is given, which asks the host nothing |
 
@@ -74,8 +74,8 @@ program links the same thing as `onebudgetspec_plugin_onevcs::OnevcsProvider`, w
 conditional request that GitHub answers 304 and does not charge; every answer's `cost` is
 onevcs's own count of the requests sent and of those charged. What onebudgetspec asks of the
 host per repository is in its README: nothing on a filled cache, one free listing when nothing
-is new, and two charged requests for a new commit or a first load of a repository that saves the
-compact file.
+is new, two charged requests after new base pushes and at most three for a first load, where base
+pushes save their rolling entries (`onebudgetspec history roll`).
 
 ## History verb
 
@@ -89,20 +89,30 @@ Run it inside a full-history checkout; ancestry is proven through onevcs's reads
 writes the compact history, `budget-history.json`, that the newest base push would have saved
 had every push saved one, from the first of these there is:
 
-1. **The checkpoint and the pushes after it.** The checkpoint is the compact file of the newest
-   `--history-artifact-name` artifact (`budget-history` by default) whose commit is in
+1. **The newest rolling entry.** `budget-history-rolling` artifacts, which base pushes alone
+   save, hold every base push since a checkpoint and name that checkpoint. The newest one at a
+   commit in `--base-sha`'s history is folded onto it: one page of that listing, that entry and,
+   unless the entry holds it, the checkpoint. It serves only where its update accounts for every
+   other listed push of that history and rolls over the commits the checkout holds; after two
+   pushes that raced, or where it is an earlier release's, the history is read as below.
+2. **The checkpoint and the pushes after it.** The checkpoint is the compact file of the newest
+   artifact holding one, a rolling entry or `--history-artifact-name` (`budget-history` by
+   default, which earlier releases wrote), whose commit is in
    `--base-sha`'s history and whose run is this repository's own. It must name the repository
    and branch, end at that artifact's own run, and hold its commits in the branch's order.
    Each later base push's `NAME` artifact, its `budget-run.json` and any
    `history-update.json`, is folded onto it in commit order.
-2. **The 20-commit file**, a `RollingHistory` written as it stands, found as below.
-3. **Every saved base push**, folded from no checkpoint.
+3. **The 20-commit file**, a `RollingHistory` written as it stands, found as below.
+4. **Every saved base push**, folded from no checkpoint.
 
 An entry of a fork's run, of another branch, at a commit outside the base head's history, or
 whose files name another repository, branch or commit is refused alone, with its reason in
-`skipped`; its commit stays a gap. Pull requests' own entries are passed over.
+`skipped`; its commit stays a gap. Pull requests' own entries are passed over. A read the rolling
+entry serves lists no results, so `skipped` names only what the rolling listing shows, and a
+newest base commit whose job saved nothing is neither held nor counted until the next push saves
+its entry.
 
-The history is never answered from part of the updates. It is unavailable, with no update
+The history is never answered from part of the updates. It is unavailable, with no results
 downloaded, when more than `--fold-limit` of them (20 by default) follow the checkpoint, until
 the next base push writes one; `--fold-all` folds however many there are, which is what a base
 push reads with. It is unavailable too when a download fails, or when the artifact listing
@@ -117,7 +127,7 @@ ancestry, never by timestamp. The run's artifact `NAME` must hold
 `rolling-history.json` at its root: a core `RollingHistory`, oldest commit first, whose last
 entry is that run's latest attempt at its head and whose every embedded commit is an ancestor
 of the next. A file failing any of that is refused whole and the next run is tried, within five
-REST requests for this lookup (three normally), besides the one compact listing; the first valid file is the only one used, and
+REST requests for this lookup (three normally), besides the rolling and compact listings; the first valid file is the only one used, and
 files are never merged. The limit is checked between onevcs calls, so two gaps remain: one artifact
 listing of several pages can pass it before returning, and a failure on a later page reports no
 cost, counting that listing as one request. A base run's artifacts normally fit one page.
@@ -131,7 +141,8 @@ cost, counting that listing as one request. A base run's artifacts normally fit 
 
 Stdout is JSON on exit 0 and 1: `status`; `selected` (the newest push the file reaches, with
 the `file` and its `entries`) or `reason`; `checkpoint` (`run_id`, `head_sha`, `artifact_id`)
-and `commits_after_checkpoint`, the base commits since, those that saved nothing included, both
+and `commits_after_checkpoint`, the base commits since, those that saved nothing included (through
+the rolling entry's own, where one is read), both
 `null` with no checkpoint; `folded`, the updates folded; `past_fold_limit`
 (`after_checkpoint`, `fold_limit`, `checkpoint`), `null` unless that is why it is unavailable;
 `skipped` (refused runs, updates and compact files);

@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use onebudgetspec_core::history::provider::ListedEntry;
 use onebudgetspec_core::history::{
-    Commit, HistoryPack, HistoryUpdate, PastFoldLimit, RUN_FILE, UPDATE_FILE,
-    UPDATE_SCHEMA_VERSION, Update, fold, updates_after,
+    Commit, FILLED_SCHEMA_VERSION, HistoryPack, HistoryUpdate, PastFoldLimit, RUN_FILE,
+    UPDATE_FILE, Update, fold, updates_after,
 };
 use onebudgetspec_core::measured::MeasuredRun;
 use onevcs::host_query::{self, NamedArtifact, NamedArtifactsRequest};
@@ -57,6 +57,14 @@ impl Followed {
 struct Sorted<'l> {
     eligible: Vec<&'l NamedArtifact>,
     refused: Vec<(&'l NamedArtifact, String)>,
+}
+
+/// One base push's update, and the entry it was read from.
+pub(super) struct Push {
+    pub(super) run_id: String,
+    pub(super) head_sha: String,
+    pub(super) artifact_id: String,
+    pub(super) update: Update,
 }
 
 /// Fold the updates of `commits`, the base commits after `checkpoint` oldest first, onto it;
@@ -141,32 +149,19 @@ pub(super) fn follow(
         Ok(chosen) => chosen,
         Err(reason) => return Followed::unavailable(reason),
     };
-    if let FoldLimit::AtMost(limit) = request.fold_limit
-        && chosen.len() > limit.get() as usize
-    {
-        let count = chosen.len();
-        let follow = at.as_ref().map_or_else(
-            || format!("{count} base commits have saved results and there is no checkpoint"),
-            |commit| {
-                format!(
-                    "{} base commits follow the newest checkpoint, {}, and {count} of them saved results",
-                    commits.len(),
-                    commit.sha
-                )
-            },
-        );
-        return Followed::Unavailable {
-            reason: format!(
-                "{follow}, more than the {limit} this read folds; the next base push writes a checkpoint"
-            ),
-            past_fold_limit: Some(PastFoldLimit::new(count, limit.get() as usize, at)),
-        };
+    if let Some(past) = past_limit(request.fold_limit, chosen.len(), commits.len(), at) {
+        return past;
     }
 
     let mut updates = Vec::with_capacity(chosen.len());
     for artifact in chosen {
         match read_update(spent, request, artifact) {
-            Ok(update) => updates.push((artifact, update)),
+            Ok(update) => updates.push(Push {
+                run_id: artifact.run_id.clone(),
+                head_sha: artifact.head_sha.as_str().to_owned(),
+                artifact_id: artifact.id.clone(),
+                update,
+            }),
             Err(ReadError::Refused(reason)) => {
                 unused = Unused::Refused;
                 spent.skip_artifact(artifact, &not_folded(&reason));
@@ -190,37 +185,88 @@ pub(super) fn follow(
             Err(reason) => return Followed::unavailable(reason),
         },
     };
-    folded(spent, checkpoint, &updates, &branch, unused)
+    match folded(spent, checkpoint, &updates, &branch) {
+        Followed::Unused(Unused::Nothing) => Followed::Unused(unused),
+        followed => followed,
+    }
+}
+
+/// The answer where `count` updates over `commits` base commits after the checkpoint, whose
+/// newest commit is `at`, are more than `fold_limit` allows; `None` where they are not.
+pub(super) fn past_limit(
+    fold_limit: FoldLimit,
+    count: usize,
+    commits: usize,
+    at: Option<Commit>,
+) -> Option<Followed> {
+    let FoldLimit::AtMost(limit) = fold_limit else {
+        return None;
+    };
+    if count <= limit.get() as usize {
+        return None;
+    }
+    let follow = at.as_ref().map_or_else(
+        || format!("{count} base commits have saved results and there is no checkpoint"),
+        |commit| {
+            format!(
+                "{commits} base commits follow the newest checkpoint, {}, and {count} of them saved results",
+                commit.sha
+            )
+        },
+    );
+    Some(Followed::Unavailable {
+        reason: format!(
+            "{follow}, more than the {limit} this read folds; the next base push writes a checkpoint"
+        ),
+        past_fold_limit: Some(PastFoldLimit::new(count, limit.get() as usize, at)),
+    })
+}
+
+/// Disclose the entries of `artifacts` that are no push of this base head's history, though
+/// they claim its branch: a fork's, or of a commit it no longer or does not yet hold.
+pub(super) fn disclose_outside(
+    spent: &mut Spent,
+    request: &HistoryRequest,
+    artifacts: &[NamedArtifact],
+    commits: &[Commit],
+    ancestors: &HashSet<String>,
+) {
+    for (artifact, reason) in sorted(request, artifacts, commits, ancestors).refused {
+        if !artifact.same_repository || !ancestors.contains(artifact.head_sha.as_str()) {
+            spent.skip_artifact(artifact, &reason);
+        }
+    }
 }
 
 /// `updates` folded one at a time, so that one whose runs core refuses is refused alone.
-fn folded(
+pub(super) fn folded(
     spent: &mut Spent,
     checkpoint: Option<&HistoryPack>,
-    updates: &[(&NamedArtifact, Update)],
+    pushes: &[Push],
     branch: &[Commit],
-    mut unused: Unused,
 ) -> Followed {
+    let mut unused = Unused::Nothing;
     let mut pack: Option<HistoryPack> = None;
     let mut newest = None;
     let mut count = 0;
-    for (artifact, update) in updates {
+    for push in pushes {
         let onto = pack.as_ref().or(checkpoint);
-        match fold(onto, std::slice::from_ref(update), branch) {
+        match fold(onto, std::slice::from_ref(&push.update), branch) {
             Ok(folded) => {
                 pack = Some(folded.packed.history);
                 count += folded.folded;
-                spent.folded(artifact);
+                spent.folded(&push.run_id);
                 newest = Some(SelectedArtifact {
-                    run_id: artifact.run_id.clone(),
-                    head_sha: artifact.head_sha.as_str().to_owned(),
-                    attempt: u64::from(update.run.run.attempt),
-                    artifact_id: artifact.id.clone(),
+                    run_id: push.run_id.clone(),
+                    head_sha: push.head_sha.clone(),
+                    attempt: u64::from(push.update.run.run.attempt),
+                    artifact_id: push.artifact_id.clone(),
                 });
             }
             Err(error) => {
                 unused = Unused::Refused;
-                spent.skip_artifact(artifact, &not_folded(&error.reason));
+                let reason = not_folded(&error.reason);
+                spent.disclose(push.run_id.clone(), push.head_sha.clone(), reason);
             }
         }
     }
@@ -241,7 +287,7 @@ fn folded(
     }
 }
 
-fn not_folded(reason: &str) -> String {
+pub(super) fn not_folded(reason: &str) -> String {
     format!("{RUN_FILE} was not folded: {reason}")
 }
 
@@ -363,9 +409,9 @@ fn read_update(
     };
     let update: HistoryUpdate = serde_json::from_slice(&bytes)
         .map_err(|error| format!("its {UPDATE_FILE} is not a history update: {error}"))?;
-    if update.schema_version != UPDATE_SCHEMA_VERSION {
+    if update.schema_version != FILLED_SCHEMA_VERSION {
         return Err(ReadError::Refused(format!(
-            "its {UPDATE_FILE} is of schema_version {}, not {UPDATE_SCHEMA_VERSION}",
+            "its {UPDATE_FILE} is of schema_version {}, not {FILLED_SCHEMA_VERSION}",
             update.schema_version
         )));
     }
@@ -379,7 +425,7 @@ fn read_update(
 }
 
 /// Refuse a file whose stated repository, branch and commit are not the push's.
-fn names_push(
+pub(super) fn names_push(
     request: &HistoryRequest,
     head: &str,
     [repository, base_ref, head_sha]: [&String; 3],

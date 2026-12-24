@@ -2,6 +2,8 @@
 //!
 //! Each journey binary compiles this module and uses its own part of it.
 #![allow(dead_code)]
+pub mod twin;
+
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -25,8 +27,10 @@ pub const RUN_FILE: &str = "budget-run.json";
 pub const UPDATE_FILE: &str = "history-update.json";
 /// The listing of base pushes' results the `history` verb asks once no rolling file is found.
 const RESULTS_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-results&";
-/// The one listing of the compact artifact the `history` verb asks before its rolling
-/// lookup, which its rolling bound does not count.
+/// The two listings the `history` verb asks before its rolling lookup, which its rolling bound
+/// does not count: the base pushes' rolling entries, first, and the compact artifact.
+const ENTRIES_LISTING_PATH: &str =
+    "/repos/owner/repo/actions/artifacts?name=budget-history-rolling&";
 const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
 
 pub fn plugin() -> PathBuf {
@@ -40,6 +44,18 @@ pub fn provider() -> PathBuf {
     std::env::var_os("PROVIDER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-provider"))
+}
+
+/// The plugin whose read of an [`twin::Twin`]'s earlier host is the reference: the installed
+/// 0.4.0 where `PLUGIN_0_4_0_BIN` names it, else this build, whose read of a repository with no
+/// rolling entry every other history journey holds to that release's.
+pub fn reference_plugin() -> PathBuf {
+    std::env::var_os("PLUGIN_0_4_0_BIN").map_or_else(plugin, PathBuf::from)
+}
+
+/// [`reference_plugin`]'s provider, by `PROVIDER_0_4_0_BIN`.
+pub fn reference_provider() -> PathBuf {
+    std::env::var_os("PROVIDER_0_4_0_BIN").map_or_else(provider, PathBuf::from)
 }
 
 /// One artifact of a stand-in repository as GitHub's repository-wide listing gives it: the
@@ -326,18 +342,21 @@ impl Host {
             .collect()
     }
 
-    /// The `history` verb's rolling lookup: every request after its one listing of the
-    /// compact artifact, which, where the verb reached the host, came first and only once,
-    /// and before it lists the base pushes to fold.
+    /// The `history` verb's rolling lookup, in a repository with no rolling entry: every
+    /// request after its one listing of those and its one of the compact artifact, which,
+    /// where the verb reached the host, came first and only once, and before it lists the
+    /// base pushes to fold.
     pub fn rolling_paths(&self) -> Vec<String> {
         let mut paths = self.paths();
-        let compact = |path: &String| path.starts_with(COMPACT_LISTING_PATH);
-        assert!(
-            paths.iter().skip(1).all(|path| !compact(path)),
-            "the compact listing is asked once, first: {paths:?}"
-        );
-        if paths.first().is_some_and(compact) {
-            paths.remove(0);
+        for listing in [ENTRIES_LISTING_PATH, COMPACT_LISTING_PATH] {
+            let asked = |path: &String| path.starts_with(listing);
+            assert!(
+                paths.iter().skip(1).all(|path| !asked(path)),
+                "{listing} is asked once, before the rolling lookup: {paths:?}"
+            );
+            if paths.first().is_some_and(asked) {
+                paths.remove(0);
+            }
         }
         paths
             .into_iter()
@@ -424,8 +443,20 @@ impl Host {
         path: &Path,
         flags: &[&str],
     ) -> HistoryAnswer {
+        self.history_of(&plugin(), checkout, base_sha, path, flags)
+    }
+
+    /// [`Self::fold_history`] by the plugin at `plugin`.
+    pub fn history_of(
+        &self,
+        plugin: &Path,
+        checkout: &Path,
+        base_sha: &str,
+        path: &Path,
+        flags: &[&str],
+    ) -> HistoryAnswer {
         let run = self
-            .command(plugin())
+            .command(plugin)
             .current_dir(checkout)
             .args(["history", "--repo", REPOSITORY, "--base-ref", BASE_REF])
             .args(["--base-sha", base_sha])

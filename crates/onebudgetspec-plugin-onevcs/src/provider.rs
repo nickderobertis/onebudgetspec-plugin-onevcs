@@ -7,7 +7,8 @@
 //!   which follows the artifact id and not always its creation time: nothing here sorts or
 //!   stops by time. `revision` is handed to the host and back unread, so a look when
 //!   nothing is new is one conditional request the host does not charge. An artifact a
-//!   fork's run uploaded is left out, whatever its branch is called.
+//!   fork's run uploaded is left out, whatever its branch is called. `newest` reads only the
+//!   pages that many entries fill, and says `complete: false` when it left any out.
 //! - `entry` downloads one artifact and writes its JSON files into the directory asked,
 //!   refusing an archive or member over [`MAX_SAVED_BYTES`] and any member whose name is
 //!   not a plain file name.
@@ -18,6 +19,7 @@
 //! Every cost is onevcs's own count of the requests sent and of those the host charged.
 use std::fs;
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -42,6 +44,8 @@ pub const MAX_SAVED_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const ENTRY_PAGES: u32 = 50;
 /// The most pages of 100 commits one listing of a branch reads, as for [`ENTRY_PAGES`].
 const COMMIT_PAGES: u32 = 20;
+/// The artifacts onevcs asks the host for on each page of a listing.
+const PAGE_ENTRIES: u32 = 100;
 
 /// The provider that reaches version control and its host through onevcs alone.
 #[derive(Debug, Clone, Copy, Default)]
@@ -64,7 +68,9 @@ impl Provider for OnevcsProvider {
             name: query.artifact.clone(),
             after,
             if_changed_from: query.revision.clone(),
-            max_pages: ENTRY_PAGES,
+            max_pages: query.newest.map_or(ENTRY_PAGES, |newest| {
+                newest.get().div_ceil(PAGE_ENTRIES).min(ENTRY_PAGES)
+            }),
         })
         .map_err(|error| {
             refused(&format!(
@@ -76,17 +82,17 @@ impl Provider for OnevcsProvider {
         if listed.newest_page_unchanged {
             return Ok(Listing::unchanged(listed.revision, cost));
         }
-        let entries = listed
+        let mut entries = listed
             .artifacts
             .iter()
             .filter_map(entry_of)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Listing::new(
-            entries,
-            listed.complete,
-            listed.revision,
-            cost,
-        ))
+        let most = query.newest.map_or(usize::MAX, |newest| {
+            usize::try_from(newest.get()).unwrap_or(usize::MAX)
+        });
+        let complete = listed.complete && entries.len() <= most;
+        entries.truncate(most);
+        Ok(Listing::new(entries, complete, listed.revision, cost))
     }
 
     fn entry(
@@ -342,6 +348,8 @@ enum Request {
         after: Option<String>,
         #[serde(default)]
         revision: Option<String>,
+        #[serde(default)]
+        newest: Option<NonZeroU32>,
     },
     Entry {
         repository: String,
@@ -407,10 +415,12 @@ pub fn answer(provider: &impl Provider, request: &[u8]) -> Result<Value, Provide
             artifact,
             after,
             revision,
+            newest,
         } => {
             let mut query = EntriesQuery::new(repository, artifact);
             query.after = after;
             query.revision = revision;
+            query.newest = newest;
             let listing = provider.entries(&query)?;
             serde_json::json!({
                 "entries": listing.entries,

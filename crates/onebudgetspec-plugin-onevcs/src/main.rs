@@ -34,10 +34,11 @@ struct Cli {
 enum Command {
     /// Write the saved history of a base branch, up to a base head.
     ///
-    /// Run it inside a full-history checkout. The checkpoint, the compact file of the newest
-    /// --history-artifact-name artifact whose commit the base head reaches, is read first,
-    /// and the --artifact-name results of the base pushes after it are folded in; where
-    /// there is none, the newest rolling file; where there is neither, every saved base push
+    /// Run it inside a full-history checkout. The newest budget-history-rolling artifact whose
+    /// commit the base head reaches is read first, folded onto the checkpoint it names. Where
+    /// it does not account for every base push, the newest checkpoint is read, from one of
+    /// those or a --history-artifact-name artifact, and the --artifact-name results of the
+    /// base pushes after it are folded in; where there is none, the newest rolling file; where there is neither, every saved base push
     /// is folded. Exit 0: PATH holds a history-pack or a RollingHistory, or, with status
     /// "empty", does not exist because no history does yet. Exit 1: the history is
     /// unavailable, and PATH does not exist. Either way, standard output is a JSON report of
@@ -64,7 +65,7 @@ struct HistoryArgs {
     /// Name of the artifact each base push saves its results in.
     #[arg(long)]
     artifact_name: String,
-    /// Name of the artifact holding the compact file, read first.
+    /// Name of the artifact earlier releases saved the compact file in.
     #[arg(long, default_value = history::DEFAULT_HISTORY_ARTIFACT)]
     history_artifact_name: String,
     // llmlint: ignore-end[invalid_states_unrepresentable]
