@@ -2740,6 +2740,16 @@ fn assert_same(read: &HistoryAnswer, report: &Value, before: &HistoryAnswer) {
     assert!(read.bytes == before.bytes, "the output is not 0.4.0's");
 }
 
+/// `read`, served by a rolling entry, is `before` but for its cost, the artifact read and what
+/// it names in `skipped`.
+#[track_caller]
+fn assert_same_but_skipped(read: &HistoryAnswer, before: &HistoryAnswer) {
+    let mut same = read.report.clone();
+    same["skipped"] = before.report["skipped"].clone();
+    same["selected"]["artifact_id"] = before.report["selected"]["artifact_id"].clone();
+    assert_same(read, &same, before);
+}
+
 fn listing(artifact: &str) -> String {
     format!("/repos/owner/repo/actions/artifacts?name={artifact}&per_page=100")
 }
@@ -2773,8 +2783,14 @@ fn more_pushes_than_a_page_are_read_from_one_listing_the_newest_entry_and_its_ch
     let pack: HistoryPack = serde_json::from_slice(read.bytes.as_ref().unwrap()).unwrap();
     assert_eq!(pack.len(), 105);
 
-    // The entry of a push that wrote a checkpoint holds it.
-    line.assert_served(99, checkpoint, None);
+    // The entry of a push that wrote a checkpoint holds it. With no commit after it 0.4.0 looked
+    // no further; the rolling listing already shows the pushes the branch has gone on to.
+    let (at_checkpoint, before) = line.read(99, &[]);
+    assert_eq!(line.twin.rolling.paths(), served(checkpoint, None));
+    let since: Vec<&str> = (100..105).rev().map(|at| line.sha(at)).collect();
+    assert_eq!(at_checkpoint.disclosed("skipped"), since);
+    assert_eq!(before.report["skipped"], json!([]));
+    assert_same_but_skipped(&at_checkpoint, &before);
     // A base head the branch has gone on from: the pushes since are named, not folded.
     let behind = line.assert_served(102, rolling_id(103), Some(checkpoint));
     assert_eq!(behind.disclosed("skipped"), [line.sha(104), line.sha(103)]);
@@ -2921,17 +2937,17 @@ fn a_checkpoint_a_force_push_abandoned_is_never_read_as_the_branchs_own() {
         line.twin.rolling.paths(),
         served(rolling_id(7), Some(rolling_id(4)))
     );
-    // 0.4.0 saw the abandoned checkpoint in the compact listing, which this read never asks.
-    let mut same = before.report["skipped"].clone();
-    let named = same.as_array_mut().unwrap();
+    // 0.4.0 also saw the abandoned checkpoint in the compact listing, which this read never
+    // asks; the push that wrote it is named either way.
+    let mut skipped = before.report["skipped"].clone();
+    let named = skipped.as_array_mut().unwrap();
     let checkpoint = named.remove(0);
     assert_eq!(checkpoint["head_sha"], abandoned[1]);
     let reason = checkpoint["reason"].as_str().unwrap();
     assert!(reason.starts_with(PACK_FILE), "{reason}");
-    assert_eq!(read.report["skipped"], same);
+    assert_eq!(read.report["skipped"], skipped);
     assert_eq!(read.disclosed("skipped"), abandoned);
-    assert_eq!(read.report["checkpoint"], before.report["checkpoint"]);
-    assert!(read.bytes == before.bytes);
+    assert_same_but_skipped(&read, &before);
 
     line.pushed_anew();
     let read = line.assert_whole(8);
@@ -2974,9 +2990,10 @@ fn an_unsaved_newest_commit_is_missing_until_the_next_push_saves_its_update() {
 }
 
 /// 0.4.0 names a refused entry it saw by listing results. A read served by a rolling entry
-/// lists none, so it cannot name that one; a read that falls back names it as 0.4.0 does.
+/// lists none, so it names what the rolling listing shows alone; a read that falls back names
+/// every one 0.4.0 does.
 #[test]
-fn an_entry_only_the_results_listing_shows_is_named_when_that_listing_is_read() {
+fn a_served_read_names_what_the_rolling_listing_shows_and_a_whole_one_all_0_4_0_does() {
     let mut line = Line::new(4);
     let newest = line.pushed(6);
     let stranger = "f".repeat(40);
@@ -2994,43 +3011,66 @@ fn an_entry_only_the_results_listing_shows_is_named_when_that_listing_is_read() 
     );
     assert_eq!(read.report["skipped"], json!([]));
     assert_eq!(before.disclosed("skipped"), [stranger.as_str()]);
-    let mut same = read.report.clone();
-    same["skipped"] = before.report["skipped"].clone();
-    same["selected"]["artifact_id"] = before.report["selected"]["artifact_id"].clone();
-    assert_same(&read, &same, &before);
+    assert_same_but_skipped(&read, &before);
+
+    // Rolling entries that are no push of this branch: a fork's, another branch's at a commit
+    // this one holds, and another branch's own, which is passed over.
+    let (copied, elsewhere) = ("e".repeat(40), "d".repeat(40));
+    let fork = Saved {
+        fork: true,
+        ..Twin::saved(9005, ROLLING_ARTIFACT, 900, &copied)
+    };
+    let shared = Saved {
+        branch: "release",
+        ..Twin::saved(9015, ROLLING_ARTIFACT, 901, line.sha(5))
+    };
+    let other = Saved {
+        branch: "release",
+        ..Twin::saved(9025, ROLLING_ARTIFACT, 902, &elsewhere)
+    };
+    for saved in [fork, shared, other] {
+        let rolling = &line.twin.rolling;
+        rolling.save_named(&saved, b"never downloaded");
+    }
+    let (read, before) = line.read(5, &[]);
+    assert_eq!(
+        line.twin.rolling.paths(),
+        served(newest, Some(rolling_id(4)))
+    );
+    assert_eq!(read.disclosed("skipped"), [line.sha(5), copied.as_str()]);
+    let reason = read.reason_for("skipped", line.sha(5));
+    assert!(reason.contains("its run is of another branch"), "{reason}");
+    let reason = read.reason_for("skipped", &copied);
+    assert!(reason.contains("its run is a fork's"), "{reason}");
+    assert_same_but_skipped(&read, &before);
 
     line.twin.rolling.expire_artifact(newest);
     let read = line.assert_whole(5);
     assert_eq!(read.disclosed("skipped"), [stranger.as_str()]);
 }
 
-/// The update carries why a push's results hold no history, without the run that saved them:
-/// the commit and the refusal are named, and the run id 0.4.0 took from its listing is blank.
+/// The update names the entry of a push whose results no history holds and not its run, so the
+/// history is read whole, as 0.4.0 names it, until a checkpoint takes the gap in.
 #[test]
-fn a_push_whose_results_no_history_holds_is_named_and_left_a_gap() {
+fn a_push_whose_results_no_history_holds_is_named_with_its_run_and_left_a_gap() {
     let mut line = Line::new(4);
     line.pushed(5);
     line.commit(1);
     line.twin.save_broken_results(&line.measured(5, 6));
-    let newest = line.pushed(1);
-    let (read, before) = line.read(6, &[]);
-    assert_eq!(
-        line.twin.rolling.paths(),
-        served(newest, Some(rolling_id(4)))
-    );
+    line.pushed(1);
+    let read = line.assert_whole(6);
     assert_eq!(read.report["folded"], 2);
     assert_eq!(read.disclosed("skipped"), [line.sha(5)]);
+    assert_eq!(read.report["skipped"][0]["run_id"], "6");
     let reason = read.reason_for("skipped", line.sha(5));
     assert!(
         reason.starts_with("budget-run.json was not folded: "),
         "{reason}"
     );
-    assert_eq!(read.report["skipped"][0]["run_id"], "");
-    let mut same = read.report.clone();
-    same["skipped"][0] = before.report["skipped"][0].clone();
-    assert_eq!(same["skipped"][0]["head_sha"], line.sha(5));
-    same["selected"]["artifact_id"] = before.report["selected"]["artifact_id"].clone();
-    assert_same(&read, &same, &before);
+
+    let checkpoint = line.pushed(1);
+    let read = line.assert_served(7, checkpoint, None);
+    assert_eq!(read.report["skipped"], json!([]));
 }
 
 /// A push the newest entry rolls forward may state a run id no host gives; the results listing

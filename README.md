@@ -94,7 +94,8 @@ had every push saved one, from the first of these there is:
    commit in `--base-sha`'s history is folded onto it: one page of that listing, that entry and,
    unless the entry holds it, the checkpoint. It serves only where its update accounts for every
    other listed push of that history and rolls over the commits the checkout holds; after two
-   pushes that raced, or where it is an earlier release's, the history is read as below.
+   pushes that raced, where it is an earlier release's, or while it rolls forward a push whose
+   results no history holds, the history is read as below.
 2. **The checkpoint and the pushes after it.** The checkpoint is the compact file of the newest
    artifact holding one, a rolling entry or `--history-artifact-name` (`budget-history` by
    default, which earlier releases wrote), whose commit is in
@@ -107,9 +108,15 @@ had every push saved one, from the first of these there is:
 
 An entry of a fork's run, of another branch, at a commit outside the base head's history, or
 whose files name another repository, branch or commit is refused alone, with its reason in
-`skipped`; its commit stays a gap. Pull requests' own entries are passed over. A read the rolling
-entry serves lists no results, so `skipped` names only what the rolling listing shows, and a
-newest base commit whose job saved nothing is neither held nor counted until the next push saves
+`skipped`; its commit stays a gap. Pull requests' own entries are passed over, as are another
+branch's at commits this one does not hold.
+
+A read the rolling entry serves lists neither results nor `--history-artifact-name`, so its
+`skipped` differs from any other read's. It names every refused entry the rolling listing shows,
+pushes after a base head that is itself a checkpoint's commit included, and omits one only those
+two listings would show: a fork's results, say, or the refusal of a checkpoint a force push
+abandoned, whose push it still names once. Every other read names them all. A served read also
+neither holds nor counts a newest base commit whose job saved nothing until the next push saves
 its entry.
 
 The history is never answered from part of the updates. It is unavailable, with no results

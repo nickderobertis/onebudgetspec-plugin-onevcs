@@ -206,9 +206,7 @@ fn serve(
         branch,
     } = serving;
     let disclosed = spent.skipped.len();
-    if !commits.is_empty() {
-        updates::disclose_outside(spent, request, &listing.artifacts, &commits, ancestors);
-    }
+    updates::disclose_outside(spent, request, &listing.artifacts, &commits, ancestors);
     let pack = found.as_ref().map(|found| found.compact.pack());
     let past = updates::past_limit(
         request.fold_limit,
@@ -218,7 +216,7 @@ fn serve(
     );
     let followed = match past {
         Some(past) => past,
-        None => match pushes(spent, request, listing, artifact, update) {
+        None => match pushes(spent, request, artifact, update) {
             Ok(pushes) => updates::folded(spent, pack, &pushes, &branch),
             Err(_) => {
                 spent.skipped.truncate(disclosed);
@@ -241,11 +239,11 @@ fn serve(
 /// branch's own is disclosed and left out.
 ///
 /// # Errors
-/// Where a push states an id no host gives a run, which only its own listing entry corrects.
+/// Where only the results listing gives a push's run id: its results are ones no history
+/// holds, of which the update names the entry alone, or they state an id no host gives a run.
 fn pushes(
     spent: &mut Spent,
     request: &HistoryRequest,
-    listing: &NamedArtifacts,
     artifact: &NamedArtifact,
     update: HistoryUpdate,
 ) -> Result<Vec<Push>, String> {
@@ -256,15 +254,8 @@ fn pushes(
         let is_own = commit.sha == artifact.head_sha.as_str();
         match commit.push {
             None => {}
-            // The update names the entry and not its run, which only a listing holding that
-            // entry says; the results listing, where most are, is not asked for it.
             Some(BasePush::Skipped { entry, reason }) => {
-                let run_id = listing
-                    .artifacts
-                    .iter()
-                    .find(|listed| listed.id == entry)
-                    .map_or_else(String::new, |listed| listed.run_id.clone());
-                spent.disclose(run_id, commit.sha, not_folded(&reason));
+                return Err(format!("entry {entry} was not folded: {reason}"));
             }
             Some(BasePush::Run { run, filled }) => {
                 let names = [&run.run.repository, &run.run.base_ref, &run.run.head_sha];

@@ -217,8 +217,8 @@ pub(super) fn past_limit(
     })
 }
 
-/// Disclose the entries of `artifacts` that are no push of this base head's history, though
-/// they claim its branch: a fork's, or of a commit it no longer or does not yet hold.
+/// Disclose the entries of `artifacts` that are no push of this base head's history: a fork's,
+/// another branch's at one of `commits`, or of a commit it no longer or does not yet hold.
 pub(super) fn disclose_outside(
     spent: &mut Spent,
     request: &HistoryRequest,
@@ -227,7 +227,9 @@ pub(super) fn disclose_outside(
     ancestors: &HashSet<String>,
 ) {
     for (artifact, reason) in sorted(request, artifacts, commits, ancestors).refused {
-        if !artifact.same_repository || !ancestors.contains(artifact.head_sha.as_str()) {
+        let on_base = artifact.head_branch.as_deref() == Some(request.base_ref.as_str());
+        if !artifact.same_repository || !on_base || !ancestors.contains(artifact.head_sha.as_str())
+        {
             spent.skip_artifact(artifact, &reason);
         }
     }
