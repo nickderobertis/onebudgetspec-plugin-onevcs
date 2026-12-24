@@ -78,7 +78,7 @@ def serve(root):
         do_GET = do_POST = do_PATCH = lambda self: self.answer()
 
         def reply(self, status, body, headers=()):
-            self.status = status
+            self.record(status)
             self.send_response(status)
             for name, value in headers:
                 self.send_header(name, value)
@@ -86,7 +86,18 @@ def serve(root):
             self.end_headers()
             self.wfile.write(body)
 
+        def record(self, status):
+            """Log a routed request once, before its answer: a client that has the answer may
+            have the log read at once."""
+            if self.recorded:
+                return
+            self.recorded = True
+            entry = {'method': self.command, 'path': self.path, 'status': status}
+            with (root / 'requests.jsonl').open('a') as log:
+                log.write(json.dumps(entry) + '\n')
+
         def answer(self):
+            self.recorded = True
             # The real `gh` asks through this listener as a proxy: an absolute URL.
             self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -99,13 +110,11 @@ def serve(root):
                 damaged = root / 'archives' / (objects[1] + '.damaged')
                 kept = root / 'archives' / (objects[1] + '.zip')
                 return self.reply(200, (damaged if damaged.exists() else kept).read_bytes())
-            self.status = None
+            self.recorded = False
             try:
                 self.route(root, state, payload)
             finally:
-                entry = {'method': self.command, 'path': self.path, 'status': self.status}
-                with (root / 'requests.jsonl').open('a') as log:
-                    log.write(json.dumps(entry) + '\n')
+                self.record(None)
 
         def arrange(self, root, what, body):
             """What befalls a repository on GitHub's side, for a journey to arrange:
