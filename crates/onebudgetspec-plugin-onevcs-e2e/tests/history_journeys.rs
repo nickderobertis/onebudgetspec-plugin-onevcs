@@ -1400,6 +1400,18 @@ fn compact_artifacts_that_cannot_be_used_are_disclosed_and_the_rolling_file_is_r
             false,
         ),
         (
+            "saved by a run whose id names none",
+            Box::new(|| {
+                let no_run = Saved {
+                    run: 0,
+                    ..saved(6008, &heads[2])
+                };
+                host.save_named(&no_run, &archive(&[(PACK_FILE, &files[2])]));
+            }),
+            Some((heads[2].as_str(), "run id: \"0\" is not a positive integer")),
+            false,
+        ),
+        (
             "oversized",
             Box::new(|| {
                 host.save_named(&saved(6005, &heads[2]), &archive(&[(PACK_FILE, &files[2])]));
@@ -2289,6 +2301,27 @@ fn a_fresh_repository_is_empty_and_its_pushes_fold_from_no_checkpoint() {
         json!({"after_checkpoint": 4, "fold_limit": 3, "checkpoint": null})
     );
     assert_eq!(answer.report["checkpoint"], Value::Null);
+}
+
+/// One push saved a compact file that cannot be used beside results that can: the results
+/// fold, and the refusal of the file stays disclosed.
+#[test]
+fn a_refused_checkpoint_stays_named_when_its_own_push_folds_from_no_checkpoint() {
+    let repository = Repository::new();
+    let host = Host::new(&"0".repeat(40));
+    let branch = Branch::linear(&host, &repository, 2);
+    let pushes = [push(0), push(1)];
+    let files = branch.per_push(&pushes);
+    branch.save(&pushes);
+    branch.checkpoint(1, b"{}");
+    for flags in FLAGS {
+        let answer = fold(&branch, &repository, flags);
+        assert_folded(&answer, &files[1], 2);
+        assert_eq!(answer.report["checkpoint"], Value::Null);
+        assert_eq!(answer.disclosed("skipped"), [branch.sha(1)]);
+        let reason = answer.reason_for("skipped", branch.sha(1));
+        assert!(reason.contains("it is not a compact history"), "{reason}");
+    }
 }
 
 #[test]

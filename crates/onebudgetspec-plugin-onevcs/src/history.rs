@@ -25,6 +25,7 @@ use std::{
     fmt, fs,
     io::{Read, Write},
     num::NonZeroU32,
+    ops::Range,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -35,7 +36,7 @@ use onevcs::host_query::{
     self, ArtifactRequest, CommitSha, HostArtifact, NamedArtifact, NamedArtifactsRequest,
     PositiveId, QueryCost, RepositorySlug, Run, RunArtifactsRequest, RunsRequest,
 };
-use serde::Serialize;
+use serde::{Serialize, ser::SerializeStruct};
 
 use crate::ancestry::{Checkout, Relation};
 
@@ -142,6 +143,7 @@ pub struct HistoryRequest {
 /// The run and artifact a history reaches: the one its file was read from, or the newest
 /// base push folded into it. The report also names the file and how many base commits it
 /// holds, both taken from the [`SavedHistory`] beside it.
+// llmlint: ignore-block[invalid_states_unrepresentable] These public fields are as the previous release published them, and a newtype would break its library consumers; every value comes from an id onevcs has decoded, and `CheckpointArtifact`, which is new, holds the typed ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectedArtifact {
     /// The producing run.
@@ -153,16 +155,31 @@ pub struct SelectedArtifact {
     /// The immutable artifact read.
     pub artifact_id: String,
 }
+// llmlint: ignore-end[invalid_states_unrepresentable]
+
+/// The run and artifact a checkpoint was saved by. Its ids are written as strings, as
+/// every id of the report is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckpointArtifact {
+    /// The run that saved it.
+    #[serde(serialize_with = "serialize_id")]
+    pub run_id: PositiveId,
+    /// The commit it ran at, the checkpoint's newest.
+    pub head_sha: CommitSha,
+    /// The immutable artifact holding it.
+    #[serde(serialize_with = "serialize_id")]
+    pub artifact_id: PositiveId,
+}
+
+fn serialize_id<S: serde::Serializer>(id: &PositiveId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&id.get())
+}
 
 /// The checkpoint a read started from, and how far the base branch has gone since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
-    /// The run that saved it.
-    pub run_id: String,
-    /// The commit it ran at, the checkpoint's newest.
-    pub head_sha: String,
-    /// The immutable artifact holding it.
-    pub artifact_id: String,
+    /// Where it was saved.
+    pub artifact: CheckpointArtifact,
     /// The base branch's commits after it through the base head, those with no saved
     /// results included.
     pub commits_after: usize,
@@ -370,35 +387,19 @@ impl Serialize for Resolution {
     }
 }
 
-#[derive(Serialize)]
-struct CheckpointReport<'a> {
-    checkpoint: Option<CheckpointArtifact<'a>>,
-    commits_after_checkpoint: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct CheckpointArtifact<'a> {
-    run_id: &'a str,
-    head_sha: &'a str,
-    artifact_id: &'a str,
-}
-
 /// The two report members a checkpoint is written as, each `null` with none.
 fn serialize_checkpoint<S: serde::Serializer>(
     checkpoint: &Option<Checkpoint>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    CheckpointReport {
-        checkpoint: checkpoint.as_ref().map(|checkpoint| CheckpointArtifact {
-            run_id: &checkpoint.run_id,
-            head_sha: &checkpoint.head_sha,
-            artifact_id: &checkpoint.artifact_id,
-        }),
-        commits_after_checkpoint: checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.commits_after),
-    }
-    .serialize(serializer)
+    let checkpoint = checkpoint.as_ref();
+    let mut members = serializer.serialize_struct("Checkpoint", 2)?;
+    members.serialize_field("checkpoint", &checkpoint.map(|found| &found.artifact))?;
+    members.serialize_field(
+        "commits_after_checkpoint",
+        &checkpoint.map(|found| found.commits_after),
+    )?;
+    members.end()
 }
 
 /// What one read did, written as JSON on standard output whichever way it ended.
@@ -482,11 +483,13 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
         Ok(checkout) => checkout,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
     };
-    let compact = spent.read_compact(request, &checkout);
-    if let Compact::Found(compact, selected) = compact {
-        return read_after(request, &checkout, *compact, selected, spent);
-    }
+    let compact = match spent.read_compact(request, &checkout) {
+        Compact::Found(found) => return read_after(request, &checkout, *found, spent),
+        Compact::Unused(unused) => Ok(unused),
+        Compact::Unread(reason) => Err(reason),
+    };
     spent.rolling_from = spent.cost.rest_requests;
+    let rolling_skips = spent.skipped.len();
     let runs = match spent.list_runs(request) {
         Ok(runs) => runs,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
@@ -518,6 +521,7 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
             }
         }
     }
+    spent.rolling_skips = rolling_skips..spent.skipped.len();
     let Some((history, selected)) = chosen else {
         let bound = if spent.rolling_spent() >= MAX_REST_REQUESTS {
             format!(
@@ -532,15 +536,12 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
             request.workflow.get(),
             request.base_ref
         );
-        let refused = matches!(compact, Compact::Refused);
-        let unknown = match compact {
-            Compact::Unread(why) => Some(why),
-            Compact::Found(..) | Compact::Refused | Compact::Absent => unread,
+        return match (compact, unread) {
+            (Ok(compact), None) => read_from_none(request, &checkout, &reason, compact, spent),
+            (Err(unknown), _) | (_, Some(unknown)) => {
+                HistoryReport::unavailable(format!("{reason}; {unknown}"), spent)
+            }
         };
-        if let Some(unknown) = unknown {
-            return HistoryReport::unavailable(format!("{reason}; {unknown}"), spent);
-        }
-        return read_from_none(request, &checkout, &reason, refused, spent);
     };
     let lost = lost_entries(&checkout, &candidates, &history);
     HistoryReport {
@@ -557,22 +558,24 @@ pub fn read(request: &HistoryRequest) -> HistoryReport {
     }
 }
 
-/// The checkpoint `compact`, with the base pushes after it folded in.
+/// The checkpoint `found`, with the base pushes after it folded in.
 fn read_after(
     request: &HistoryRequest,
     checkout: &Checkout<'_>,
-    compact: CompactHistory,
-    selected: SelectedArtifact,
+    found: ProvenCompact,
     mut spent: Spent,
 ) -> HistoryReport {
-    let commits = match checkout.branch(Some(&selected.head_sha)) {
+    let ProvenCompact {
+        compact,
+        artifact,
+        attempt,
+    } = found;
+    let commits = match checkout.branch(Some(&artifact.head_sha)) {
         Ok(commits) => commits,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
     };
     let checkpoint = Checkpoint {
-        run_id: selected.run_id.clone(),
-        head_sha: selected.head_sha.clone(),
-        artifact_id: selected.artifact_id.clone(),
+        artifact,
         commits_after: commits.len(),
     };
     let followed = updates::follow(
@@ -583,8 +586,13 @@ fn read_after(
         &commits,
     );
     let resolution = match followed {
-        Followed::Nothing | Followed::AllRefused => Resolution::Available {
-            selected,
+        Followed::Unused(_) => Resolution::Available {
+            selected: SelectedArtifact {
+                run_id: checkpoint.artifact.run_id.get().to_string(),
+                head_sha: checkpoint.artifact.head_sha.as_str().to_owned(),
+                attempt,
+                artifact_id: checkpoint.artifact.artifact_id.get().to_string(),
+            },
             history: SavedHistory::Compact(Box::new(compact)),
             folded: 0,
         },
@@ -592,7 +600,6 @@ fn read_after(
             history,
             newest,
             folded,
-            ..
         } => Resolution::Available {
             selected: newest,
             history: SavedHistory::Compact(history),
@@ -610,48 +617,42 @@ fn read_after(
 }
 
 /// Every saved base push folded from no checkpoint, where the rolling lookup found nothing
-/// for the reason `no_rolling`. `refused` says a compact file was found and refused.
+/// for the reason `no_rolling`, and the compact file's came to `compact`.
 fn read_from_none(
     request: &HistoryRequest,
     checkout: &Checkout<'_>,
     no_rolling: &str,
-    refused: bool,
+    compact: Unused,
     mut spent: Spent,
 ) -> HistoryReport {
     let commits: Vec<Commit> = match checkout.branch(None) {
         Ok(commits) => commits,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
     };
-    let followed = match updates::follow(&mut spent, request, checkout, None, &commits) {
-        Followed::Nothing if refused => Followed::AllRefused,
-        followed => followed,
-    };
+    let followed = updates::follow(&mut spent, request, checkout, None, &commits);
     let resolution = match followed {
-        Followed::AllRefused => Resolution::unavailable(format!(
-            "{no_rolling}; and nothing listed as {} or {} could be used",
-            request.history_artifact_name, request.artifact_name
-        )),
-        Followed::Nothing => Resolution::Empty {
-            reason: format!(
-                "no history exists yet: no base push of {} through {} has saved one",
-                request.base_ref,
-                request.base_sha.as_str()
-            ),
+        Followed::Unused(updates) => match (compact, updates) {
+            (Unused::Nothing, Unused::Nothing) => Resolution::Empty {
+                reason: format!(
+                    "no history exists yet: no base push of {} through {} has saved one",
+                    request.base_ref,
+                    request.base_sha.as_str()
+                ),
+            },
+            (Unused::Refused, _) | (_, Unused::Refused) => Resolution::unavailable(format!(
+                "{no_rolling}; and nothing listed as {} or {} could be used",
+                request.history_artifact_name, request.artifact_name
+            )),
         },
         Followed::Folded {
             history,
             newest,
-            runs,
             folded,
-        } => {
-            // The rolling lookup disclosed these for holding no rolling file.
-            spent.skipped.retain(|skip| !runs.contains(&skip.run_id));
-            Resolution::Available {
-                selected: newest,
-                history: SavedHistory::Compact(history),
-                folded,
-            }
-        }
+        } => Resolution::Available {
+            selected: newest,
+            history: SavedHistory::Compact(history),
+            folded,
+        },
         Followed::Unavailable {
             reason,
             past_fold_limit,
@@ -663,14 +664,28 @@ fn read_from_none(
     HistoryReport::ended(resolution, None, spent)
 }
 
+/// What a listing held of this branch's, where none of it could be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unused {
+    /// Nothing at all.
+    Nothing,
+    /// Only entries that were refused, each disclosed.
+    Refused,
+}
+
+/// A compact file proven to be the one its artifact's run saved.
+struct ProvenCompact {
+    compact: CompactHistory,
+    artifact: CheckpointArtifact,
+    attempt: u64,
+}
+
 /// How the lookup of the compact file ended.
 enum Compact {
     /// The newest one, proven.
-    Found(Box<CompactHistory>, SelectedArtifact),
-    /// None that could be used, each refusal disclosed.
-    Refused,
-    /// None of this branch is listed.
-    Absent,
+    Found(Box<ProvenCompact>),
+    /// None that could be used.
+    Unused(Unused),
     /// Whether there is one is unknown, for this reason.
     Unread(String),
 }
@@ -704,6 +719,8 @@ struct Spent {
     skipped: Vec<Disclosure>,
     /// The requests made before the rolling lookup began, which its bound does not count.
     rolling_from: u32,
+    /// The part of `skipped` the rolling lookup disclosed.
+    rolling_skips: Range<usize>,
     /// Archives downloaded for the rolling lookup, by artifact id: the entries it looks in
     /// are updates too, and none is downloaded twice.
     archives: HashMap<String, Vec<u8>>,
@@ -713,6 +730,20 @@ impl Spent {
     /// The requests the rolling lookup has made.
     fn rolling_spent(&self) -> u32 {
         self.cost.rest_requests - self.rolling_from
+    }
+
+    /// Withdraw what the rolling lookup disclosed of `artifact`'s run, that it saved no
+    /// rolling file, now that its own update is folded.
+    fn folded(&mut self, artifact: &NamedArtifact) {
+        let disclosed = self.rolling_skips.clone().find(|at| {
+            self.skipped
+                .get(*at)
+                .is_some_and(|skip| skip.run_id == artifact.run_id)
+        });
+        if let Some(at) = disclosed {
+            self.skipped.remove(at);
+            self.rolling_skips.end -= 1;
+        }
     }
 
     fn skip_artifact(&mut self, artifact: &NamedArtifact, reason: &str) {
@@ -752,14 +783,14 @@ impl Spent {
                 return Compact::Unread(reason);
             }
         };
-        let mut refused = false;
+        let mut unused = Unused::Nothing;
         for artifact in &listing.artifacts {
             if !artifact.same_repository
                 || artifact.head_branch.as_deref() != Some(request.base_ref.as_str())
             {
                 continue;
             }
-            refused = true;
+            unused = Unused::Refused;
             match checkout.relation_to_base(artifact.head_sha.as_str()) {
                 Relation::Ancestor => {}
                 Relation::Unrelated => {
@@ -783,7 +814,7 @@ impl Spent {
                 }
             }
             let error = match self.read_pack(request, checkout, artifact) {
-                Ok((compact, selected)) => return Compact::Found(Box::new(compact), selected),
+                Ok(found) => return Compact::Found(Box::new(found)),
                 Err(error) => error,
             };
             let unread = matches!(error, ReadError::Unread(_));
@@ -792,7 +823,7 @@ impl Spent {
             return if unread {
                 Compact::Unread(reason)
             } else {
-                Compact::Refused
+                Compact::Unused(Unused::Refused)
             };
         }
         if !listing.complete {
@@ -801,11 +832,7 @@ impl Spent {
                 request.history_artifact_name
             ));
         }
-        if refused {
-            Compact::Refused
-        } else {
-            Compact::Absent
-        }
+        Compact::Unused(unused)
     }
 
     fn read_pack(
@@ -813,7 +840,7 @@ impl Spent {
         request: &HistoryRequest,
         checkout: &Checkout<'_>,
         artifact: &NamedArtifact,
-    ) -> Result<(CompactHistory, SelectedArtifact), ReadError> {
+    ) -> Result<ProvenCompact, ReadError> {
         if artifact.expired {
             return Err(format!("artifact {} has expired", artifact.id).into());
         }
@@ -824,6 +851,11 @@ impl Spent {
             )
             .into());
         }
+        let run_id = artifact
+            .run_id
+            .parse::<PositiveId>()
+            .map_err(|reason| format!("run id: {reason}"))?;
+        let artifact_id = positive_artifact_id(&artifact.id)?;
         let archive = self.archive(request, &artifact.id)?;
         let compact = CompactHistory::parse(member(&archive, PACK_FILE)?)
             .map_err(|error| format!("it is not a compact history: {error}"))?;
@@ -867,13 +899,15 @@ impl Spent {
                 "its commit {out_of_order} is not an ancestor of the next, so it is not in this branch's order"
             )
         })?;
-        let selected = SelectedArtifact {
-            run_id: artifact.run_id.clone(),
-            head_sha: artifact.head_sha.as_str().to_owned(),
+        Ok(ProvenCompact {
             attempt: u64::from(newest.run.attempt),
-            artifact_id: artifact.id.clone(),
-        };
-        Ok((compact, selected))
+            compact,
+            artifact: CheckpointArtifact {
+                run_id,
+                head_sha: artifact.head_sha.clone(),
+                artifact_id,
+            },
+        })
     }
 
     fn add(&mut self, cost: QueryCost) {
@@ -1032,10 +1066,7 @@ impl Spent {
         if let Some(archive) = self.archives.remove(id) {
             return Ok(archive);
         }
-        let id = id
-            .parse::<PositiveId>()
-            .map_err(|reason| format!("artifact id: {reason}"))?;
-        self.download(request, id)
+        self.download(request, positive_artifact_id(id)?)
     }
 
     fn download(
@@ -1067,6 +1098,11 @@ impl Spent {
         fs::read(&output)
             .map_err(|error| ReadError::Unread(format!("cannot read the download: {error}")))
     }
+}
+
+fn positive_artifact_id(id: &str) -> Result<PositiveId, String> {
+    id.parse()
+        .map_err(|reason| format!("artifact id: {reason}"))
 }
 
 /// The one member `name` of an artifact, read without extracting anything.

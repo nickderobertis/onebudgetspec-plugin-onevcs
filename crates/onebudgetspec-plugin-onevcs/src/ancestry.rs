@@ -80,8 +80,8 @@ impl<'a> Checkout<'a> {
 
     /// The base branch's own commits up to the base head, oldest first: its first-parent
     /// line, which is what a base push packs by. After `after` when it is given.
-    pub(crate) fn branch(&self, after: Option<&str>) -> Result<Vec<Commit>, String> {
-        let after = after.map(|after| Sha(after.to_owned()));
+    pub(crate) fn branch(&self, after: Option<&CommitSha>) -> Result<Vec<Commit>, String> {
+        let after = after.map(|after| Sha(after.as_str().to_owned()));
         let head = Sha(self.base.as_str().to_owned());
         history::commit_facts(self.directory, after.as_ref(), &head, true)
             .map_err(|reason| one_line(&reason.to_string()))?

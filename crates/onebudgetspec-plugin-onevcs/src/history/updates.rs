@@ -17,7 +17,7 @@ use onevcs::host_query::{self, NamedArtifact, NamedArtifactsRequest};
 
 use super::{
     CompactHistory, FoldLimit, HistoryRequest, MAX_SAVED_BYTES, ReadError, SelectedArtifact, Spent,
-    member, optional_member,
+    Unused, member, optional_member,
 };
 use crate::ancestry::Checkout;
 use crate::provider::{ENTRY_PAGES, entry_of};
@@ -28,17 +28,13 @@ const PAGES: [u32; 3] = [1, 5, ENTRY_PAGES];
 
 /// What following a checkpoint, or none, came to.
 pub(super) enum Followed {
-    /// The listing held nothing that could pass for an update.
-    Nothing,
-    /// The listing held entries that could pass for updates, and every one was refused.
-    AllRefused,
+    /// No update was folded: none was listed, or every one was refused.
+    Unused(Unused),
     /// The file the newest folded push would have saved.
     Folded {
         history: Box<CompactHistory>,
         /// The newest folded update.
         newest: SelectedArtifact,
-        /// The runs folded.
-        runs: HashSet<String>,
         folded: usize,
     },
     /// Not every update could be read, or there are more than the fold limit.
@@ -49,15 +45,6 @@ pub(super) enum Followed {
 }
 
 impl Followed {
-    /// No update was folded, and `any_refused` says whether one was listed and refused.
-    fn without_updates(any_refused: bool) -> Self {
-        if any_refused {
-            Self::AllRefused
-        } else {
-            Self::Nothing
-        }
-    }
-
     fn unavailable(reason: String) -> Self {
         Self::Unavailable {
             reason,
@@ -82,7 +69,7 @@ pub(super) fn follow(
     commits: &[Commit],
 ) -> Followed {
     if commits.is_empty() {
-        return Followed::Nothing;
+        return Followed::Unused(Unused::Nothing);
     }
     // No journey fails this one: git has just listed `commits` up to the same head, so only a
     // stand-in git, which these tests never use, could. The branch listing's failure has one.
@@ -124,11 +111,12 @@ pub(super) fn follow(
     }
     // `PAGES` is never empty, so there is always a last listing.
     let Some((listing, done)) = listing else {
-        return Followed::Nothing;
+        return Followed::Unused(Unused::Nothing);
     };
     let Sorted { eligible, refused } = sorted(request, &listing.artifacts, commits, &ancestors);
-    let any_refused = !refused.is_empty();
+    let mut unused = Unused::Nothing;
     for (artifact, reason) in &refused {
+        unused = Unused::Refused;
         spent.skip_artifact(artifact, reason);
     }
     if !done {
@@ -176,12 +164,11 @@ pub(super) fn follow(
     }
 
     let mut updates = Vec::with_capacity(chosen.len());
-    let mut unusable = any_refused;
     for artifact in chosen {
         match read_update(spent, request, artifact) {
             Ok(update) => updates.push((artifact, update)),
             Err(ReadError::Refused(reason)) => {
-                unusable = true;
+                unused = Unused::Refused;
                 spent.skip_artifact(artifact, &not_folded(&reason));
             }
             Err(ReadError::Unread(reason)) => {
@@ -194,7 +181,7 @@ pub(super) fn follow(
         }
     }
     if updates.is_empty() {
-        return Followed::without_updates(unusable);
+        return Followed::Unused(unused);
     }
     let branch = match checkpoint {
         None => commits.to_vec(),
@@ -203,7 +190,7 @@ pub(super) fn follow(
             Err(reason) => return Followed::unavailable(reason),
         },
     };
-    folded(spent, checkpoint, &updates, &branch, unusable)
+    folded(spent, checkpoint, &updates, &branch, unused)
 }
 
 /// `updates` folded one at a time, so that one whose runs core refuses is refused alone.
@@ -212,11 +199,10 @@ fn folded(
     checkpoint: Option<&HistoryPack>,
     updates: &[(&NamedArtifact, Update)],
     branch: &[Commit],
-    mut refused: bool,
+    mut unused: Unused,
 ) -> Followed {
     let mut pack: Option<HistoryPack> = None;
     let mut newest = None;
-    let mut runs = HashSet::new();
     let mut count = 0;
     for (artifact, update) in updates {
         let onto = pack.as_ref().or(checkpoint);
@@ -224,7 +210,7 @@ fn folded(
             Ok(folded) => {
                 pack = Some(folded.packed.history);
                 count += folded.folded;
-                runs.insert(artifact.run_id.clone());
+                spent.folded(artifact);
                 newest = Some(SelectedArtifact {
                     run_id: artifact.run_id.clone(),
                     head_sha: artifact.head_sha.as_str().to_owned(),
@@ -233,19 +219,18 @@ fn folded(
                 });
             }
             Err(error) => {
-                refused = true;
+                unused = Unused::Refused;
                 spent.skip_artifact(artifact, &not_folded(&error.reason));
             }
         }
     }
     let (Some(pack), Some(newest)) = (pack, newest) else {
-        return Followed::without_updates(refused);
+        return Followed::Unused(unused);
     };
     match CompactHistory::of(pack) {
         Ok(history) => Followed::Folded {
             history: Box::new(history),
             newest,
-            runs,
             folded: count,
         },
         // No journey fails this one: core just made the pack, and no input leaves it

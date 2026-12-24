@@ -3,9 +3,10 @@ use std::{
     num::NonZeroU32,
     path::PathBuf,
     process::ExitCode,
+    sync::LazyLock,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Arg, ArgAction, ArgMatches, FromArgMatches, Parser, Subcommand};
 use onebudgetspec_core::delivery::{DeliveryResult, PublishRequest, Reporter};
 use onebudgetspec_plugin_onevcs::{
     history::{self, ArtifactName, FoldLimit, HistoryRequest, Resolution},
@@ -67,18 +68,68 @@ struct HistoryArgs {
     #[arg(long, default_value = history::DEFAULT_HISTORY_ARTIFACT)]
     history_artifact_name: String,
     // llmlint: ignore-end[invalid_states_unrepresentable]
-    /// Most base pushes after the newest checkpoint to fold; with more, the history is
-    /// unavailable.
-    #[arg(long, value_name = "N", default_value_t = history::DEFAULT_FOLD_LIMIT)]
-    fold_limit: NonZeroU32,
-    /// Fold every base push after the newest checkpoint, as a base push writing the next
-    /// one needs.
-    #[arg(long, conflicts_with = "fold_limit")]
-    fold_all: bool,
+    #[command(flatten)]
+    fold: FoldFlags,
     /// Where to write the history JSON.
     #[arg(long)]
     output: PathBuf,
 }
+
+/// `--fold-limit` and `--fold-all`, parsed as the one [`FoldLimit`] they state between them.
+#[derive(Debug)]
+struct FoldFlags(FoldLimit);
+
+impl clap::Args for FoldFlags {
+    fn augment_args(command: clap::Command) -> clap::Command {
+        static DEFAULT: LazyLock<String> =
+            LazyLock::new(|| history::DEFAULT_FOLD_LIMIT.to_string());
+        command
+            .arg(
+                Arg::new(FOLD_LIMIT)
+                    .long("fold-limit")
+                    .value_name("N")
+                    .value_parser(clap::value_parser!(NonZeroU32))
+                    .default_value(DEFAULT.as_str())
+                    .help(
+                        "Most base pushes after the newest checkpoint to fold; with more, the history is unavailable",
+                    ),
+            )
+            .arg(
+                Arg::new(FOLD_ALL)
+                    .long("fold-all")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with(FOLD_LIMIT)
+                    .help(
+                        "Fold every base push after the newest checkpoint, as a base push writing the next one needs",
+                    ),
+            )
+    }
+
+    fn augment_args_for_update(command: clap::Command) -> clap::Command {
+        Self::augment_args(command)
+    }
+}
+
+impl FromArgMatches for FoldFlags {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self(if matches.get_flag(FOLD_ALL) {
+            FoldLimit::All
+        } else {
+            matches
+                .get_one(FOLD_LIMIT)
+                .copied()
+                .map_or_else(FoldLimit::default, FoldLimit::AtMost)
+        }))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+const FOLD_LIMIT: &str = "fold_limit";
+const FOLD_ALL: &str = "fold_all";
 
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -124,11 +175,7 @@ fn run_history(args: HistoryArgs) -> (io::Result<()>, ExitCode) {
             workflow: args.workflow,
             artifact_name,
             history_artifact_name,
-            fold_limit: if args.fold_all {
-                FoldLimit::All
-            } else {
-                FoldLimit::AtMost(args.fold_limit)
-            },
+            fold_limit: args.fold.0,
             checkout: PathBuf::from("."),
         };
         history::read_to_file(&request, &args.output)
