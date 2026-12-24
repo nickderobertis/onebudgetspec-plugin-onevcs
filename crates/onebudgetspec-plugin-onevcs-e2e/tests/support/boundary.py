@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# llmlint: ignore-block[e2e_not_mocked] GitHub is a paid, rate-limited third-party service whose host-side conditions (expiry, outages, pagination) only a stand-in can arrange; this file doubles its HTTP boundary alone, and the executables, git, `gh`, files and sockets are real.
 """The external GitHub HTTP boundary, and the `gh` executable that forwards to it.
 
 `serve ROOT` answers from ROOT/state.json and logs requests to ROOT/requests.jsonl. It is
@@ -16,6 +17,7 @@ naming it in `If-None-Match` is answered 304, which GitHub does not charge for; 
 bytes are served from `/objects/`, a redirect GitHub does not charge for and this log does
 not record.
 """
+# llmlint: ignore-end[e2e_not_mocked]
 import hashlib
 import http.server
 import json
@@ -303,10 +305,12 @@ def serve(root):
                                 % (base, number + 1)))
             self.reply(200, json.dumps({'artifacts': page}).encode(), headers)
 
+    # llmlint: ignore-block[e2e_not_mocked] GitHub is a paid, rate-limited third-party service whose host-side conditions (expiry, outages, pagination) only a stand-in can arrange; this real loopback server is that stand-in.
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Host)
     (root / 'port.ready').write_text(str(server.server_port) + '\n')
     (root / 'port.ready').replace(root / 'port')
     server.serve_forever()
+    # llmlint: ignore-end[e2e_not_mocked]
 
 
 def gh(args):
