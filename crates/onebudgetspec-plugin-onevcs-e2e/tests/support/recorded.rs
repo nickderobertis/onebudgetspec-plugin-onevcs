@@ -36,6 +36,36 @@ fn published(name: &str) -> Option<PathBuf> {
     Some(program)
 }
 
+/// The answer `read`, one record of a history recording, holds, or what is wrong with it.
+fn recorded_answer(read: &Value) -> Result<HistoryAnswer, String> {
+    let members = read.as_object().ok_or("is no object")?;
+    let member = |name: &str| members.get(name).ok_or(format!("holds no {name}"));
+    let code = member("code")?;
+    let code = serde_json::from_value(code.clone())
+        .map_err(|error| format!("holds a code that is none: {error}"))?;
+    let report = member("report")?;
+    if !report.is_object() && !report.is_null() {
+        return Err("holds a report that is no object".into());
+    }
+    let stderr = member("stderr")?
+        .as_str()
+        .ok_or("holds a stderr that is no text")?;
+    let output: Option<String> = serde_json::from_value(member("output")?.clone())
+        .map_err(|error| format!("holds an output that is no text: {error}"))?;
+    let history = output
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("holds an output that is no JSON: {error}"))?;
+    Ok(HistoryAnswer {
+        code,
+        report: report.clone(),
+        stderr: stderr.to_owned(),
+        history,
+        bytes: output.map(String::into_bytes),
+    })
+}
+
 /// The `history` verb's answers to one line of reads, in the order they are asked.
 pub struct RecordedReads {
     file: PathBuf,
@@ -53,7 +83,14 @@ impl RecordedReads {
         } else {
             let text = std::fs::read(&file)
                 .unwrap_or_else(|error| panic!("{}: {error}; {RERECORD}", file.display()));
-            serde_json::from_slice(&text).unwrap()
+            let reads: Vec<Value> = serde_json::from_slice(&text)
+                .unwrap_or_else(|error| panic!("{}: {error}; {RERECORD}", file.display()));
+            for (at, read) in reads.iter().enumerate() {
+                if let Err(why) = recorded_answer(read) {
+                    panic!("{}: read {at} {why}; {RERECORD}", file.display());
+                }
+            }
+            reads
         };
         Self {
             file,
@@ -83,16 +120,7 @@ impl RecordedReads {
         let read = reads
             .get(at)
             .unwrap_or_else(|| panic!("{} holds no read {at}; {RERECORD}", self.file.display()));
-        let bytes = read["output"].as_str().map(|text| text.as_bytes().to_vec());
-        HistoryAnswer {
-            code: serde_json::from_value(read["code"].clone()).unwrap(),
-            report: read["report"].clone(),
-            stderr: read["stderr"].as_str().unwrap().to_owned(),
-            history: bytes
-                .as_ref()
-                .map(|bytes| serde_json::from_slice(bytes).unwrap()),
-            bytes,
-        }
+        recorded_answer(read).unwrap()
     }
 }
 
