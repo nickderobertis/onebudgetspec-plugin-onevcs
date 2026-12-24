@@ -88,8 +88,13 @@ pub fn rolling_id(run: u64) -> u64 {
     run * 10 + 5
 }
 
+/// The number the host gave `run`, which its saved id may write a word before.
 pub fn run_id(run: &MeasuredRun) -> u64 {
-    run.run.run_id.parse().unwrap()
+    let digits = run
+        .run
+        .run_id
+        .trim_start_matches(|c: char| !c.is_ascii_digit());
+    digits.parse().unwrap()
 }
 
 impl Twin {
@@ -200,6 +205,16 @@ impl Twin {
     /// Save `rolled` as its push's rolling entry, and any checkpoint in it as the earlier
     /// release's; the rolling entry's id.
     pub fn save_rolled(&self, rolled: &RolledPush) -> u64 {
+        self.upload_rolled(rolled, &[&self.rolling], &[&self.earlier])
+    }
+
+    /// `rolled` as an earlier release saved its push on both hosts: any checkpoint in it, and
+    /// no rolling entry.
+    pub fn save_compact(&self, rolled: &RolledPush) {
+        self.upload_rolled(rolled, &[], &self.hosts());
+    }
+
+    fn upload_rolled(&self, rolled: &RolledPush, rolling: &[&Host], compact: &[&Host]) -> u64 {
         let run = run_id(&rolled.run);
         let head = &rolled.run.run.head_sha;
         let files = rolled.files().unwrap();
@@ -208,11 +223,13 @@ impl Twin {
             .map(|(name, bytes)| (name.to_owned(), bytes))
             .collect();
         let entry = Self::saved(rolling_id(run), ROLLING_ARTIFACT, run, head);
-        self.upload(&[&self.rolling], &entry, files);
+        self.upload(rolling, &entry, files);
         if let Some(checkpoint) = &rolled.checkpoint {
-            let compact = Self::saved(rolling_id(run), HISTORY_ARTIFACT, run, head);
+            let saved = Self::saved(rolling_id(run), HISTORY_ARTIFACT, run, head);
             let file = serde_json::to_vec(checkpoint).unwrap();
-            (self.save)(&self.earlier, &compact, &archive(&[(PACK_FILE, &file)]));
+            for host in compact {
+                (self.save)(host, &saved, &archive(&[(PACK_FILE, &file)]));
+            }
         }
         rolling_id(run)
     }

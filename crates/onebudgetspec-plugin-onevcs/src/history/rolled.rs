@@ -216,10 +216,16 @@ fn serve(
         commits.len(),
         pack.and_then(|pack| pack.commits().pop()),
     );
-    let followed = past.unwrap_or_else(|| {
-        let pushes = pushes(spent, request, listing, artifact, update);
-        updates::folded(spent, pack, &pushes, &branch)
-    });
+    let followed = match past {
+        Some(past) => past,
+        None => match pushes(spent, request, listing, artifact, update) {
+            Ok(pushes) => updates::folded(spent, pack, &pushes, &branch),
+            Err(_) => {
+                spent.skipped.truncate(disclosed);
+                return Standing::Whole;
+            }
+        },
+    };
     if found.is_none() && matches!(followed, Followed::Unused(_)) {
         spent.skipped.truncate(disclosed);
         return Standing::Whole;
@@ -233,13 +239,16 @@ fn serve(
 
 /// Each push `update`, read from `artifact`, rolls forward, oldest first; one that is not this
 /// branch's own is disclosed and left out.
+///
+/// # Errors
+/// Where a push states an id no host gives a run, which only its own listing entry corrects.
 fn pushes(
     spent: &mut Spent,
     request: &HistoryRequest,
     listing: &NamedArtifacts,
     artifact: &NamedArtifact,
     update: HistoryUpdate,
-) -> Vec<Push> {
+) -> Result<Vec<Push>, String> {
     let mut own = Some(update.filled);
     let commits = update.rolled.map_or_else(Vec::new, |rolled| rolled.commits);
     let mut pushes = Vec::with_capacity(commits.len());
@@ -274,15 +283,15 @@ fn pushes(
                     filled
                 };
                 pushes.push(Push {
-                    run_id,
-                    head_sha: commit.sha,
-                    artifact_id: artifact.id.clone(),
+                    run_id: run_id.parse()?,
+                    head_sha: commit.sha.parse()?,
+                    artifact_id: super::positive_artifact_id(&artifact.id)?,
                     update: Update::new(*run, filled),
                 });
             }
         }
     }
-    pushes
+    Ok(pushes)
 }
 
 /// The rolling entries holding a checkpoint, newest first, through the newest one whose commit

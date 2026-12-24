@@ -2144,6 +2144,8 @@ fn a_checkpoint_followed_only_by_refused_updates_is_itself_the_history() {
 fn assert_reported_as_before(answer: &HistoryAnswer, mut before: Value) {
     before["folded"] = json!(0);
     before["past_fold_limit"] = Value::Null;
+    // The count reported is of the requests named.
+    before["cost"]["rest_requests"] = json!(before["cost"]["requests"].as_array().unwrap().len());
     let mut report = answer.report.clone();
     for added in ["checkpoint", "commits_after_checkpoint"] {
         assert!(report.as_object_mut().unwrap().remove(added).is_some());
@@ -2174,7 +2176,7 @@ fn a_repository_of_an_earlier_release_reads_as_that_release_read_it() {
                     "artifact_id": "3003", "entries": 3, "file": PACK_FILE,
                 },
                 "skipped": [], "lost": [],
-                "cost": {"graphql_points": 0, "rest_requests": 3, "requests": [
+                "cost": {"graphql_points": 0, "requests": [
                     "repos/owner/repo/actions/artifacts?name=budget-history-rolling&per_page=100",
                     "repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
                     "repos/owner/repo/actions/artifacts/3003/zip",
@@ -2205,7 +2207,7 @@ fn a_repository_of_an_earlier_release_reads_as_that_release_read_it() {
                     "artifact_id": "1002", "entries": 2, "file": ROLLING_FILE,
                 },
                 "skipped": [], "lost": [],
-                "cost": {"graphql_points": 0, "rest_requests": 5, "requests": [
+                "cost": {"graphql_points": 0, "requests": [
                     "repos/owner/repo/actions/artifacts?name=budget-history-rolling&per_page=100",
                     "repos/owner/repo/actions/artifacts?name=budget-history&per_page=100",
                     "repos/owner/repo/actions/workflows/42/runs?branch=main&event=push&status=completed&per_page=20",
@@ -2790,18 +2792,11 @@ fn more_pushes_than_a_page_are_read_from_one_listing_the_newest_entry_and_its_ch
 fn a_checkpoint_past_the_newest_page_is_read_by_name_or_found_gone() {
     let mut line = Line::new(4);
     let newest = line.pushed(11);
-    let page = |state: &mut Value| state["page_size"] = json!(2);
-    line.twin.rolling.update(page);
+    line.twin.rolling.serve_pages_of(2);
     line.assert_served(10, newest, Some(rolling_id(8)));
 
     for host in line.twin.hosts() {
-        host.update(|state| {
-            state["gone"] = json!([rolling_id(8)]);
-            for listed in state["named"].as_object_mut().unwrap().values_mut() {
-                let listed = listed.as_array_mut().unwrap();
-                listed.retain(|entry| entry["id"] != rolling_id(8));
-            }
-        });
+        host.delete_artifact(rolling_id(8));
     }
     let read = line.assert_whole(10);
     assert_eq!(
@@ -2829,20 +2824,22 @@ fn a_branch_with_no_checkpoint_yet_is_read_from_its_newest_entry_alone() {
 /// or in the artifact earlier releases wrote where no rolling entry holds one.
 #[test]
 fn a_schema_1_newest_entry_is_read_past_as_0_4_0_reads_the_same_runs() {
+    let push_schema_1 = |line: &mut Line| {
+        line.commit(1);
+        let run = line.measured(6, 7);
+        line.twin.save_results(&run, &[]);
+        let update = HistoryUpdate::new(REPOSITORY, BASE_REF, line.sha(6), Vec::new());
+        assert_eq!(update.schema_version, 1);
+        let entry = archive(&[
+            (RUN_FILE, &serde_json::to_vec(&run).unwrap()),
+            (UPDATE_FILE, &serde_json::to_vec(&update).unwrap()),
+        ]);
+        let saved = Twin::saved(rolling_id(7), ROLLING_ARTIFACT, 7, line.sha(6));
+        line.twin.rolling.save_named(&saved, &entry);
+    };
     let mut line = Line::new(4);
     line.pushed(6);
-    line.commit(1);
-    let run = line.measured(6, 7);
-    line.twin.save_results(&run, &[]);
-    let update = HistoryUpdate::new(REPOSITORY, BASE_REF, line.sha(6), Vec::new());
-    assert_eq!(update.schema_version, 1);
-    let entry = archive(&[
-        (RUN_FILE, &serde_json::to_vec(&run).unwrap()),
-        (UPDATE_FILE, &serde_json::to_vec(&update).unwrap()),
-    ]);
-    let saved = Twin::saved(rolling_id(7), ROLLING_ARTIFACT, 7, line.sha(6));
-    line.twin.rolling.save_named(&saved, &entry);
-
+    push_schema_1(&mut line);
     let read = line.assert_whole(6);
     assert_eq!(read.report["folded"], 3);
     assert_eq!(
@@ -2855,15 +2852,20 @@ fn a_schema_1_newest_entry_is_read_past_as_0_4_0_reads_the_same_runs() {
     );
 
     // Only that entry, beside a compact history an earlier release saved.
-    line.twin.rolling.update(|state| {
-        let listed = state["named"][ROLLING_ARTIFACT].as_array_mut().unwrap();
-        listed.retain(|entry| entry["id"] == rolling_id(7));
-    });
-    let compact = line.twin.earlier.state()["named"][HISTORY_ARTIFACT].clone();
-    line.twin
-        .rolling
-        .update(|state| state["named"][HISTORY_ARTIFACT] = compact);
-    line.assert_whole(6);
+    let mut line = Line::new(4);
+    line.commit(6);
+    for at in 0..6 {
+        let run = line.measured(at, at as u64 + 1);
+        line.twin.save_results(&run, &[]);
+        line.twin
+            .save_compact(&line.twin.roll(&run, Vec::new(), &line.commits));
+    }
+    push_schema_1(&mut line);
+    let read = line.assert_whole(6);
+    assert_eq!(
+        read.report["checkpoint"]["artifact_id"],
+        rolling_id(4).to_string()
+    );
 }
 
 #[test]
@@ -2997,11 +2999,7 @@ fn an_entry_only_the_results_listing_shows_is_named_when_that_listing_is_read() 
     same["selected"]["artifact_id"] = before.report["selected"]["artifact_id"].clone();
     assert_same(&read, &same, &before);
 
-    line.twin.rolling.update(|state| {
-        let listed = state["named"][ROLLING_ARTIFACT].as_array_mut().unwrap();
-        let entry = listed.iter_mut().find(|entry| entry["id"] == newest);
-        entry.unwrap()["expired"] = json!(true);
-    });
+    line.twin.rolling.expire_artifact(newest);
     let read = line.assert_whole(5);
     assert_eq!(read.disclosed("skipped"), [stranger.as_str()]);
 }
@@ -3035,6 +3033,22 @@ fn a_push_whose_results_no_history_holds_is_named_and_left_a_gap() {
     assert_same(&read, &same, &before);
 }
 
+/// A push the newest entry rolls forward may state a run id no host gives; the results listing
+/// has the host's own.
+#[test]
+fn a_push_stating_no_host_run_id_is_read_whole_and_named_by_the_hosts() {
+    let mut line = Line::new(4);
+    line.pushed(5);
+    line.commit(1);
+    let mut run = line.measured(5, 6);
+    run.run.run_id = "local-6".into();
+    line.twin.push(&run, Vec::new(), &line.commits);
+    line.pushed(1);
+    let read = line.assert_whole(6);
+    assert_eq!(read.report["folded"], 3);
+    assert_eq!(read.report["skipped"], json!([]));
+}
+
 /// What cannot be read is never taken for what is not there, and what is refused is read
 /// past.
 #[test]
@@ -3043,13 +3057,6 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
     let newest = line.pushed(6);
     let checkpoint = rolling_id(4);
     let rolling = &line.twin.rolling;
-    let saved = rolling.state();
-    let refuse = |id: u64, bytes: &[u8]| {
-        let path = rolling.root.path().join(format!("archives/{id}.zip"));
-        let kept = std::fs::read(&path).unwrap();
-        std::fs::write(&path, bytes).unwrap();
-        (path, kept)
-    };
 
     for (gone, why) in [
         (
@@ -3061,7 +3068,7 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
             "budget-history.json was refused: could not download",
         ),
     ] {
-        rolling.update(|state| state["gone"] = json!([gone]));
+        rolling.lose_artifact(REPOSITORY, gone);
         for flags in FLAGS {
             let (read, _) = line.read(5, flags);
             let reason = assert_unavailable(&read);
@@ -3070,31 +3077,32 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
             let downloads = asked.iter().filter(|path| **path == download(gone));
             assert_eq!(downloads.count(), 1, "{asked:?}");
         }
+        rolling.recover();
     }
-    rolling.update(|state| *state = saved.clone());
 
-    rolling.update(|state| state["named_status"] = json!({ROLLING_ARTIFACT: 500}));
+    rolling.fail_listing(ROLLING_ARTIFACT, 500);
     let (read, _) = line.read(5, &[]);
     let reason = assert_unavailable(&read);
     assert!(
         reason.contains("could not list the budget-history-rolling artifacts"),
         "{reason}"
     );
-    rolling.update(|state| *state = saved.clone());
+    rolling.recover();
 
     // A newest entry holding no update that reads: the one before it names the checkpoint.
     for bytes in [archive(&[(UPDATE_FILE, b"{}")]), b"not a zip".to_vec()] {
-        let (path, kept) = refuse(newest, &bytes);
+        rolling.damage_artifact(newest, &bytes);
         line.assert_whole(5);
-        std::fs::write(path, kept).unwrap();
     }
+    rolling.recover();
+    line.assert_served(5, newest, Some(checkpoint));
 
     // A checkpoint that is no compact history is refused as 0.4.0 refuses it: named, with
     // the pushes then folded from none.
     let broken = archive(&[(PACK_FILE, b"{}")]);
-    let compact = line.twin.earlier.root.path();
-    std::fs::write(compact.join(format!("archives/{checkpoint}.zip")), &broken).unwrap();
-    refuse(checkpoint, &broken);
+    for host in line.twin.hosts() {
+        host.damage_artifact(checkpoint, &broken);
+    }
     let read = line.assert_whole(5);
     assert_eq!(read.report["checkpoint"], Value::Null);
     let reason = read.reason_for("skipped", line.sha(3));

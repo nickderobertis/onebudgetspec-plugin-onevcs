@@ -13,11 +13,11 @@ use onebudgetspec_core::history::{
     UPDATE_FILE, Update, fold, updates_after,
 };
 use onebudgetspec_core::measured::MeasuredRun;
-use onevcs::host_query::{self, NamedArtifact, NamedArtifactsRequest};
+use onevcs::host_query::{self, CommitSha, NamedArtifact, NamedArtifactsRequest, PositiveId};
 
 use super::{
     CompactHistory, FoldLimit, HistoryRequest, MAX_SAVED_BYTES, ReadError, SelectedArtifact, Spent,
-    Unused, member, optional_member,
+    Unused, member, optional_member, positive_artifact_id,
 };
 use crate::ancestry::Checkout;
 use crate::provider::{ENTRY_PAGES, entry_of};
@@ -61,9 +61,9 @@ struct Sorted<'l> {
 
 /// One base push's update, and the entry it was read from.
 pub(super) struct Push {
-    pub(super) run_id: String,
-    pub(super) head_sha: String,
-    pub(super) artifact_id: String,
+    pub(super) run_id: PositiveId,
+    pub(super) head_sha: CommitSha,
+    pub(super) artifact_id: PositiveId,
     pub(super) update: Update,
 }
 
@@ -156,12 +156,7 @@ pub(super) fn follow(
     let mut updates = Vec::with_capacity(chosen.len());
     for artifact in chosen {
         match read_update(spent, request, artifact) {
-            Ok(update) => updates.push(Push {
-                run_id: artifact.run_id.clone(),
-                head_sha: artifact.head_sha.as_str().to_owned(),
-                artifact_id: artifact.id.clone(),
-                update,
-            }),
+            Ok(push) => updates.push(push),
             Err(ReadError::Refused(reason)) => {
                 unused = Unused::Refused;
                 spent.skip_artifact(artifact, &not_folded(&reason));
@@ -255,18 +250,22 @@ pub(super) fn folded(
             Ok(folded) => {
                 pack = Some(folded.packed.history);
                 count += folded.folded;
-                spent.folded(&push.run_id);
+                spent.folded(push.run_id);
                 newest = Some(SelectedArtifact {
-                    run_id: push.run_id.clone(),
-                    head_sha: push.head_sha.clone(),
+                    run_id: push.run_id.get().to_string(),
+                    head_sha: push.head_sha.as_str().to_owned(),
                     attempt: u64::from(push.update.run.run.attempt),
-                    artifact_id: push.artifact_id.clone(),
+                    artifact_id: push.artifact_id.get().to_string(),
                 });
             }
             Err(error) => {
                 unused = Unused::Refused;
                 let reason = not_folded(&error.reason);
-                spent.disclose(push.run_id.clone(), push.head_sha.clone(), reason);
+                spent.disclose(
+                    push.run_id.get().to_string(),
+                    push.head_sha.as_str().to_owned(),
+                    reason,
+                );
             }
         }
     }
@@ -394,7 +393,19 @@ fn read_update(
     spent: &mut Spent,
     request: &HistoryRequest,
     artifact: &NamedArtifact,
-) -> Result<Update, ReadError> {
+) -> Result<Push, ReadError> {
+    let push = |update| -> Result<Push, String> {
+        // No journey fails either id: onevcs wrote both from the numbers the host gave.
+        Ok(Push {
+            run_id: artifact
+                .run_id
+                .parse()
+                .map_err(|reason| format!("run id: {reason}"))?,
+            head_sha: artifact.head_sha.clone(),
+            artifact_id: positive_artifact_id(&artifact.id)?,
+            update,
+        })
+    };
     let archive = spent.archive(request, &artifact.id)?;
     let head = artifact.head_sha.as_str();
     let run: MeasuredRun = serde_json::from_slice(&member(&archive, RUN_FILE)?)
@@ -405,7 +416,7 @@ fn read_update(
         [&run.run.repository, &run.run.base_ref, &run.run.head_sha],
     )?;
     let Some(bytes) = optional_member(&archive, UPDATE_FILE)? else {
-        return Ok(Update::new(run, Vec::new()));
+        return Ok(push(Update::new(run, Vec::new()))?);
     };
     let update: HistoryUpdate = serde_json::from_slice(&bytes)
         .map_err(|error| format!("its {UPDATE_FILE} is not a history update: {error}"))?;
@@ -421,7 +432,7 @@ fn read_update(
         [&update.repository, &update.base_ref, &update.head_sha],
     )
     .map_err(|reason| format!("its {UPDATE_FILE} is not this push's: {reason}"))?;
-    Ok(Update::new(run, update.filled))
+    Ok(push(Update::new(run, update.filled))?)
 }
 
 /// Refuse a file whose stated repository, branch and commit are not the push's.

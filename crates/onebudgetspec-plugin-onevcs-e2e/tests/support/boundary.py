@@ -15,6 +15,9 @@ every request about it is refused. A listing's first page carries an `ETag`, and
 naming it in `If-None-Match` is answered 304, which GitHub does not charge for; an archive's
 bytes are served from `/objects/`, a redirect GitHub does not charge for and this log does
 not record.
+
+A journey arranges what no upload does by `POST /setup/WHAT`, which neither `gh` sends nor
+the log records: see `arrange`.
 """
 import hashlib
 import http.server
@@ -52,11 +55,15 @@ def serve(root):
             # The real `gh` asks through this listener as a proxy: an absolute URL.
             self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            if self.command == 'POST' and self.path.startswith('/setup/'):
+                return self.arrange(root, self.path.removeprefix('/setup/'), json.loads(body))
             payload = json.loads(body) if body else {}
             state = json.loads((root / 'state.json').read_text())
             objects = re.fullmatch(r'/objects/(\d+)', self.path)
             if objects:
-                return self.reply(200, (root / 'archives' / (objects[1] + '.zip')).read_bytes())
+                damaged = root / 'archives' / (objects[1] + '.damaged')
+                kept = root / 'archives' / (objects[1] + '.zip')
+                return self.reply(200, (damaged if damaged.exists() else kept).read_bytes())
             self.status = None
             try:
                 self.route(root, state, payload)
@@ -64,6 +71,45 @@ def serve(root):
                 entry = {'method': self.command, 'path': self.path, 'status': self.status}
                 with (root / 'requests.jsonl').open('a') as log:
                     log.write(json.dumps(entry) + '\n')
+
+        def arrange(self, root, what, asked):
+            """What befalls a repository on GitHub's side, for a journey to arrange:
+
+            `pages` lists `size` artifacts a page; `delete` drops an artifact from its listing
+            and its download; `expire` lists it as expired and drops its download; `lose` fails
+            its download alone; `damage` serves `bytes` (hex) for it; `outage` answers `status`
+            to the listing of `name`; `recover` ends every loss, damage and outage.
+            """
+            state = json.loads((root / 'state.json').read_text())
+            own = state.get('repos', {}).get(asked['repository'])
+            held = state if own is None else own
+            listings = list(state.get('named', {}).values()) if own is None else [own['artifacts']]
+            number = asked.get('artifact')
+            if what == 'pages':
+                held['page_size'] = asked['size']
+            elif what == 'delete':
+                for listed in listings:
+                    listed[:] = [entry for entry in listed if entry['id'] != number]
+                held.setdefault('gone', []).append(number)
+            elif what == 'expire':
+                for entry in (entry for listed in listings for entry in listed):
+                    entry['expired'] = entry['expired'] or entry['id'] == number
+                held.setdefault('gone', []).append(number)
+            elif what == 'lose':
+                held.setdefault('lost', []).append(number)
+            elif what == 'damage':
+                (root / 'archives' / ('%d.damaged' % number)).write_bytes(bytes.fromhex(asked['bytes']))
+            elif what == 'outage':
+                held.setdefault('named_status', {})[asked['name']] = asked['status']
+            elif what == 'recover':
+                held.pop('lost', None)
+                held.pop('named_status', None)
+                for damaged in (root / 'archives').glob('*.damaged'):
+                    damaged.unlink()
+            else:
+                return self.fail(404, 'no setup ' + what)
+            (root / 'state.json').write_text(json.dumps(state))
+            self.reply(200, b'{}')
 
         def route(self, root, state, payload):
             if self.headers.get('Authorization', '') in ('', 'Bearer ', 'token '):
@@ -123,7 +169,7 @@ def serve(root):
                     commits = [c for c in commits if c['commit']['committer']['date'] >= since]
                 return self.page(slug, rest, query, commits, repo.get('page_size'))
             archive = re.fullmatch(r'actions/artifacts/(\d+)/zip', rest)
-            if archive and int(archive[1]) in repo.get('gone', []):
+            if archive and int(archive[1]) in repo.get('gone', []) + repo.get('lost', []):
                 return self.fail(410, 'Artifact has expired')
             if archive:
                 return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
@@ -168,7 +214,7 @@ def serve(root):
                 artifacts = state['artifacts'].get(listed[1], [])
                 return self.reply(200, json.dumps({'artifacts': artifacts}).encode())
             archive = re.fullmatch(r'/repos/owner/repo/actions/artifacts/(\d+)/zip', path)
-            if archive and int(archive[1]) in state.get('gone', []):
+            if archive and int(archive[1]) in state.get('gone', []) + state.get('lost', []):
                 return self.fail(410, 'Artifact has expired')
             if archive:
                 return self.reply(302, b'', [('Location', '/objects/' + archive[1])])

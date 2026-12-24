@@ -1121,6 +1121,9 @@ fn entries_reads_no_more_pages_than_the_newest_it_is_asked_for_and_says_what_it_
     assert_eq!(entries(Some(5)), (newest(5), false, vec![first.clone()]));
     let (keys, complete, pages) = entries(Some(101));
     assert_eq!((keys, complete, pages.len()), (newest(101), false, 2));
+    // The host's whole listing is read, and an entry of it left out.
+    let (keys, complete, pages) = entries(Some(204));
+    assert_eq!((keys, complete, pages.len()), (newest(204), false, 3));
     // As many as there are, and more: every one, so the answer is whole.
     for count in [None, Some(205), Some(1000)] {
         let (keys, complete, pages) = entries(count);
@@ -1282,8 +1285,7 @@ fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_c
 
     // A newest entry that is gone is an error naming it, never an older history.
     let newest = push(121);
-    twin.rolling
-        .repository(SLUG, |repository| repository["gone"] = json!([newest]));
+    twin.rolling.lose_artifact(SLUG, newest);
     let cold = tempfile::tempdir().unwrap();
     let store = store(&twin.rolling, &support::provider(), cold.path());
     let error = history::refresh(&store, &[Unit::new(SLUG)]).unwrap_err();

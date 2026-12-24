@@ -768,7 +768,8 @@ impl Spent {
 
     /// Withdraw what the rolling lookup disclosed of run `run_id`, that it saved no rolling
     /// file, now that its own update is folded.
-    fn folded(&mut self, run_id: &str) {
+    fn folded(&mut self, run_id: PositiveId) {
+        let run_id = run_id.get().to_string();
         let disclosed = self.rolling_skips.clone().find(|at| {
             self.skipped
                 .get(*at)

@@ -5,7 +5,8 @@
 pub mod twin;
 
 use std::{
-    io::Write,
+    io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -33,29 +34,55 @@ const ENTRIES_LISTING_PATH: &str =
     "/repos/owner/repo/actions/artifacts?name=budget-history-rolling&";
 const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
 
+/// The executable `variable` names, or `otherwise` where it is unset.
+fn executable(variable: &str, otherwise: impl FnOnce() -> PathBuf) -> PathBuf {
+    let Some(named) = std::env::var_os(variable) else {
+        return otherwise();
+    };
+    let path = PathBuf::from(named);
+    assert!(
+        path.is_absolute() && is_executable(&path),
+        "{variable} must be the absolute path of an executable file, not {}",
+        path.display()
+    );
+    path
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 pub fn plugin() -> PathBuf {
-    std::env::var_os("PLUGIN_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-plugin-onevcs"))
+    executable("PLUGIN_BIN", || {
+        workspace().join("target/debug/onebudgetspec-plugin-onevcs")
+    })
 }
 
 /// The built history provider, which the released core CLI finds on `PATH` by its name.
 pub fn provider() -> PathBuf {
-    std::env::var_os("PROVIDER_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-provider"))
+    executable("PROVIDER_BIN", || {
+        workspace().join("target/debug/onebudgetspec-provider")
+    })
 }
 
 /// The plugin whose read of an [`twin::Twin`]'s earlier host is the reference: the installed
 /// 0.4.0 where `PLUGIN_0_4_0_BIN` names it, else this build, whose read of a repository with no
 /// rolling entry every other history journey holds to that release's.
 pub fn reference_plugin() -> PathBuf {
-    std::env::var_os("PLUGIN_0_4_0_BIN").map_or_else(plugin, PathBuf::from)
+    executable("PLUGIN_0_4_0_BIN", plugin)
 }
 
 /// [`reference_plugin`]'s provider, by `PROVIDER_0_4_0_BIN`.
 pub fn reference_provider() -> PathBuf {
-    std::env::var_os("PROVIDER_0_4_0_BIN").map_or_else(provider, PathBuf::from)
+    executable("PROVIDER_0_4_0_BIN", provider)
 }
 
 /// One artifact of a stand-in repository as GitHub's repository-wide listing gives it: the
@@ -293,6 +320,69 @@ impl Host {
     fn store_archive(&self, id: u64, bytes: &[u8]) {
         let path = self.root.path().join("archives").join(format!("{id}.zip"));
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Ask the stand-in to arrange `what` in `repository`; `boundary.py`'s `arrange` lists what
+    /// it can.
+    fn setup(&self, repository: &str, what: &str, mut asked: Value) {
+        asked["repository"] = json!(repository);
+        let body = asked.to_string();
+        let address = self.url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /setup/{what} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let status = answer.split(' ').nth(1);
+        assert_eq!(status, Some("200"), "setup {what}: {answer}");
+    }
+
+    /// List `size` artifacts of `owner/repo` a page, whatever a request asks for.
+    pub fn serve_pages_of(&self, size: usize) {
+        self.setup(REPOSITORY, "pages", json!({"size": size}));
+    }
+
+    /// Someone deletes the artifact.
+    pub fn delete_artifact(&self, id: u64) {
+        self.setup(REPOSITORY, "delete", json!({"artifact": id}));
+    }
+
+    /// The artifact's retention ends.
+    pub fn expire_artifact(&self, id: u64) {
+        self.setup(REPOSITORY, "expire", json!({"artifact": id}));
+    }
+
+    /// The artifact's download fails while its listing still offers it.
+    pub fn lose_artifact(&self, repository: &str, id: u64) {
+        self.setup(repository, "lose", json!({"artifact": id}));
+    }
+
+    /// The artifact's download gives `bytes`, not what was uploaded.
+    pub fn damage_artifact(&self, id: u64, bytes: &[u8]) {
+        let bytes: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.setup(
+            REPOSITORY,
+            "damage",
+            json!({"artifact": id, "bytes": bytes}),
+        );
+    }
+
+    /// Listing the artifacts called `name` answers `status`.
+    pub fn fail_listing(&self, name: &str, status: u16) {
+        self.setup(
+            REPOSITORY,
+            "outage",
+            json!({"name": name, "status": status}),
+        );
+    }
+
+    /// Every lost or damaged artifact and failing listing is as it was.
+    pub fn recover(&self) {
+        self.setup(REPOSITORY, "recover", json!({}));
     }
 
     /// A branch's commits as GitHub lists them, newest first.
