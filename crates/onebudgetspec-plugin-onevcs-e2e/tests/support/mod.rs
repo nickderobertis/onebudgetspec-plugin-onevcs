@@ -349,7 +349,10 @@ impl Host {
         .unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
-        let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+        let status = answer
+            .strip_prefix("HTTP/1.")
+            .and_then(|line| line.split(' ').nth(1)?.parse().ok())
+            .unwrap_or_else(|| panic!("setup {what} was answered no HTTP status: {answer:?}"));
         (status, answer)
     }
 

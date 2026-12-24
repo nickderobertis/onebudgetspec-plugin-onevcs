@@ -29,7 +29,8 @@ def directory(value):
     return text(value) and Path(value).is_dir()
 
 
-# The protocol's requests: each one's members, those it must hold and those it may.
+# The protocol's requests: each one's members, those it must hold and those it may. Core writes
+# every request the store journey sends here, so one core changed is refused and fails it.
 REQUESTS = {
     'workspace': ({'directory': text}, {}),
     'entries': ({'repository': text, 'artifact': text},
