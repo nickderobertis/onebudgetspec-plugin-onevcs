@@ -28,11 +28,10 @@ const PAGES: [u32; 3] = [1, 5, ENTRY_PAGES];
 
 /// What following a checkpoint, or none, came to.
 pub(super) enum Followed {
-    /// No update was folded.
-    Nothing {
-        /// Whether the listing held a base-branch entry that could not be used.
-        refused: bool,
-    },
+    /// The listing held no base-branch entry to fold.
+    Nothing,
+    /// The listing held base-branch entries, and every one was refused.
+    AllRefused,
     /// The file the newest folded push would have saved.
     Folded {
         history: Box<CompactHistory>,
@@ -50,6 +49,15 @@ pub(super) enum Followed {
 }
 
 impl Followed {
+    /// No update was folded, and `any_refused` says whether one was listed and refused.
+    fn without_updates(any_refused: bool) -> Self {
+        if any_refused {
+            Self::AllRefused
+        } else {
+            Self::Nothing
+        }
+    }
+
     fn unavailable(reason: String) -> Self {
         Self::Unavailable {
             reason,
@@ -74,7 +82,7 @@ pub(super) fn follow(
     commits: &[Commit],
 ) -> Followed {
     if commits.is_empty() {
-        return Followed::Nothing { refused: false };
+        return Followed::Nothing;
     }
     let ancestors = match checkout.ancestors() {
         Ok(ancestors) => ancestors,
@@ -114,7 +122,7 @@ pub(super) fn follow(
     }
     // `PAGES` is never empty, so there is always a last listing.
     let Some((listing, done)) = listing else {
-        return Followed::Nothing { refused: false };
+        return Followed::Nothing;
     };
     let Sorted { eligible, refused } = sorted(request, &listing.artifacts, commits, &ancestors);
     let any_refused = refused
@@ -184,7 +192,7 @@ pub(super) fn follow(
         }
     }
     if updates.is_empty() {
-        return Followed::Nothing { refused: unusable };
+        return Followed::without_updates(unusable);
     }
     let branch = match checkpoint {
         None => commits.to_vec(),
@@ -229,7 +237,7 @@ fn folded(
         }
     }
     let (Some(pack), Some(newest)) = (pack, newest) else {
-        return Followed::Nothing { refused };
+        return Followed::without_updates(refused);
     };
     match CompactHistory::of(pack) {
         Ok(history) => Followed::Folded {

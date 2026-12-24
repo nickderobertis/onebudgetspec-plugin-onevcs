@@ -583,7 +583,7 @@ fn read_after(
         &commits,
     );
     let resolution = match followed {
-        Followed::Nothing { .. } => Resolution::Available {
+        Followed::Nothing | Followed::AllRefused => Resolution::Available {
             selected,
             history: SavedHistory::Compact(Box::new(compact)),
             folded: 0,
@@ -622,14 +622,16 @@ fn read_from_none(
         Ok(commits) => commits,
         Err(reason) => return HistoryReport::unavailable(reason, spent),
     };
-    let resolution = match updates::follow(&mut spent, request, checkout, None, &commits) {
-        Followed::Nothing {
-            refused: entries_refused,
-        } if refused || entries_refused => Resolution::unavailable(format!(
+    let followed = match updates::follow(&mut spent, request, checkout, None, &commits) {
+        Followed::Nothing if refused => Followed::AllRefused,
+        followed => followed,
+    };
+    let resolution = match followed {
+        Followed::AllRefused => Resolution::unavailable(format!(
             "{no_rolling}; and nothing listed as {} or {} could be used",
             request.history_artifact_name, request.artifact_name
         )),
-        Followed::Nothing { .. } => Resolution::Empty {
+        Followed::Nothing => Resolution::Empty {
             reason: format!(
                 "no history exists yet: no base push of {} through {} has saved one",
                 request.base_ref,
