@@ -6,7 +6,9 @@
 #![cfg(unix)]
 mod support;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use chrono::{DateTime, Utc};
 use onebudgetspec_core::config::Sources;
@@ -1215,6 +1217,105 @@ fn untimed(mut value: Value) -> String {
     }
     strip(&mut value);
     value.to_string()
+}
+
+/// The recorded provider refuses, by name, a request that is not the protocol's and a file
+/// that holds no recorded answers, so no journey compares this build with a misread one.
+#[test]
+fn the_recorded_provider_refuses_a_malformed_request_or_recording() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/recorded_provider.py");
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("answers.json");
+    let ask = |held: &str, request: &str| {
+        std::fs::write(&file, held).unwrap();
+        let mut child = Command::new("python3")
+            .arg(&script)
+            .args([file.to_str().unwrap(), "push 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(request.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let entries = r#"{"op": "entries", "repository": "acme/rolling", "artifact": "a"}"#;
+    let key = r#"push 1 {"artifact": "a", "op": "entries", "repository": "acme/rolling"}"#;
+    let answer = json!({"code": 0, "stdout": "{}", "stderr": "", "files": {}});
+    let good = json!({ key: answer }).to_string();
+    assert_eq!(
+        ask(&good, entries),
+        (Some(0), "{}".to_owned(), String::new())
+    );
+
+    for (request, why) in [
+        ("{", "Expecting property name"),
+        ("[]", "it must be an object"),
+        ("{}", "op cannot be null"),
+        (r#"{"op": "vanish"}"#, "op cannot be \"vanish\""),
+        (
+            r#"{"op": "entries", "repository": "acme/rolling"}"#,
+            "entries needs artifact",
+        ),
+        (
+            r#"{"op": "entries", "repository": 7, "artifact": "a"}"#,
+            "repository cannot be 7",
+        ),
+        (
+            r#"{"op": "entries", "repository": "r", "artifact": "a", "newest": 0}"#,
+            "newest cannot be 0",
+        ),
+        (
+            r#"{"op": "entries", "repository": "r", "artifact": "a", "key": "1"}"#,
+            "entries holds no key",
+        ),
+    ] {
+        let (code, stdout, stderr) = ask(&good, request);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{request}");
+        let refusal = "not a provider protocol request: ";
+        assert!(
+            stderr.starts_with(refusal) && stderr.contains(why),
+            "{stderr}"
+        );
+    }
+
+    let with = |member: &str, value: Value| {
+        let mut answer = answer.clone();
+        answer[member] = value;
+        json!({ key: answer }).to_string()
+    };
+    for (held, why) in [
+        ("{".to_owned(), "Expecting property name"),
+        ("[]".to_owned(), "it must be an object"),
+        (
+            json!({ key: {"code": 0} }).to_string(),
+            "must hold exactly code",
+        ),
+        (with("code", json!("0")), "a member of another type"),
+        (
+            with("files", json!({"../escaped": ""})),
+            "a file that is no plain name",
+        ),
+        (
+            with("files", json!({"run.json": ""})),
+            "files it has nowhere to put",
+        ),
+        ("{}".to_owned(), "holds no answer to"),
+    ] {
+        let (code, stdout, stderr) = ask(&held, entries);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{held}");
+        assert!(
+            stderr.contains(why) && stderr.contains("just record-plugin-0-4-0"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

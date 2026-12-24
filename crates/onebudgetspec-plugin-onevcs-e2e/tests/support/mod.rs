@@ -328,6 +328,7 @@ impl Host {
         std::fs::write(path, bytes).unwrap();
     }
 
+    // llmlint: ignore-block[tests_mirror_real_usage] GitHub is a paid, rate-limited third-party service these journeys double, and what befalls a repository on its side (expiry, deletion, lost or damaged downloads, outages, pagination) no interface of the plugin can produce; only the stand-in's setup can arrange it, and each journey still drives the installed executable and asserts on what it answers.
     /// Ask the stand-in to arrange `what` in `repository`; `boundary.py`'s `arrange` lists what
     /// it can.
     fn setup(&self, repository: &str, what: &str, mut asked: Value) {
@@ -395,6 +396,7 @@ impl Host {
     pub fn recover(&self) {
         self.setup(REPOSITORY, "recover", json!({}));
     }
+    // llmlint: ignore-end[tests_mirror_real_usage]
 
     /// A branch's commits as GitHub lists them, newest first.
     pub fn set_commits(&self, slug: &str, branch: &str, commits: Value) {

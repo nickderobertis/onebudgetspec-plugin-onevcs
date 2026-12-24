@@ -15,9 +15,6 @@ every request about it is refused. A listing's first page carries an `ETag`, and
 naming it in `If-None-Match` is answered 304, which GitHub does not charge for; an archive's
 bytes are served from `/objects/`, a redirect GitHub does not charge for and this log does
 not record.
-
-A journey arranges what no upload does by `POST /setup/WHAT`, which neither `gh` sends nor
-the log records: see `arrange`.
 """
 import hashlib
 import http.server
@@ -43,6 +40,10 @@ def text(value):
     return type(value) is str and value != ''
 
 
+# llmlint: ignore-block[tests_mirror_real_usage] GitHub is a paid, rate-limited third-party service these journeys double, and what befalls a repository on its side (expiry, deletion, lost or damaged downloads, outages, pagination) no interface of the plugin can produce; only the stand-in's setup can arrange it, and each journey still drives the installed executable and asserts on what it answers.
+# A journey arranges what no upload does by `POST /setup/WHAT`, which neither `gh` sends nor
+# the log records: see `arrange`.
+#
 # What each `POST /setup/WHAT` body holds beside its `repository`: every field, and its check.
 SETUPS = {
     'pages': {'size': positive},
@@ -68,6 +69,7 @@ def setup_request(what, body, repositories):
         if not valid(asked[field]):
             raise ValueError('%s cannot be %s' % (field, json.dumps(asked[field])))
     return asked
+# llmlint: ignore-end[tests_mirror_real_usage]
 
 
 def serve(root):
@@ -101,8 +103,10 @@ def serve(root):
             # The real `gh` asks through this listener as a proxy: an absolute URL.
             self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            # llmlint: ignore-block[tests_mirror_real_usage] Setup arranges what only GitHub's own side can do to the doubled third-party host; see `SETUPS`.
             if self.command == 'POST' and self.path.startswith('/setup/'):
                 return self.arrange(root, self.path.removeprefix('/setup/'), body)
+            # llmlint: ignore-end[tests_mirror_real_usage]
             payload = json.loads(body) if body else {}
             state = json.loads((root / 'state.json').read_text())
             objects = re.fullmatch(r'/objects/(\d+)', self.path)
@@ -116,6 +120,7 @@ def serve(root):
             finally:
                 self.record(None)
 
+        # llmlint: ignore-block[tests_mirror_real_usage] Setup arranges what only GitHub's own side can do to the doubled third-party host; see `SETUPS`.
         def arrange(self, root, what, body):
             """What befalls a repository on GitHub's side, for a journey to arrange:
 
@@ -159,6 +164,7 @@ def serve(root):
                     damaged.unlink()
             (root / 'state.json').write_text(json.dumps(state))
             self.reply(200, b'{}')
+        # llmlint: ignore-end[tests_mirror_real_usage]
 
         def route(self, root, state, payload):
             if self.headers.get('Authorization', '') in ('', 'Bearer ', 'token '):
