@@ -247,8 +247,8 @@ fn pushes(
         let is_own = commit.sha == artifact.head_sha.as_str();
         match commit.push {
             None => {}
-            // Its text comes from core's own reading of a results entry that no rolling entry
-            // carried, so only the wording can differ from what reading that entry here says.
+            // The update names the entry and not its run, which only a listing holding that
+            // entry says; the results listing, where most are, is not asked for it.
             Some(BasePush::Skipped { entry, reason }) => {
                 let run_id = listing
                     .artifacts

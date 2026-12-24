@@ -3006,6 +3006,35 @@ fn an_entry_only_the_results_listing_shows_is_named_when_that_listing_is_read() 
     assert_eq!(read.disclosed("skipped"), [stranger.as_str()]);
 }
 
+/// The update carries why a push's results hold no history, without the run that saved them:
+/// the commit and the refusal are named, and the run id 0.4.0 took from its listing is blank.
+#[test]
+fn a_push_whose_results_no_history_holds_is_named_and_left_a_gap() {
+    let mut line = Line::new(4);
+    line.pushed(5);
+    line.commit(1);
+    line.twin.save_broken_results(&line.measured(5, 6));
+    let newest = line.pushed(1);
+    let (read, before) = line.read(6, &[]);
+    assert_eq!(
+        line.twin.rolling.paths(),
+        served(newest, Some(rolling_id(4)))
+    );
+    assert_eq!(read.report["folded"], 2);
+    assert_eq!(read.disclosed("skipped"), [line.sha(5)]);
+    let reason = read.reason_for("skipped", line.sha(5));
+    assert!(
+        reason.starts_with("budget-run.json was not folded: "),
+        "{reason}"
+    );
+    assert_eq!(read.report["skipped"][0]["run_id"], "");
+    let mut same = read.report.clone();
+    same["skipped"][0] = before.report["skipped"][0].clone();
+    assert_eq!(same["skipped"][0]["head_sha"], line.sha(5));
+    same["selected"]["artifact_id"] = before.report["selected"]["artifact_id"].clone();
+    assert_same(&read, &same, &before);
+}
+
 /// What cannot be read is never taken for what is not there, and what is refused is read
 /// past.
 #[test]

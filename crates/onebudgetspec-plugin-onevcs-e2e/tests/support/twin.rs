@@ -168,6 +168,17 @@ impl Twin {
         self.upload(&self.hosts(), &pull, Vec::new());
     }
 
+    /// Results of `run` holding no run at all, as a job that broke while saving leaves.
+    pub fn save_broken_results(&self, run: &MeasuredRun) {
+        let (id, head) = (run_id(run), run.run.head_sha.as_str());
+        let results = Self::saved(results_id(id), ARTIFACT, id, head);
+        self.upload(
+            &self.hosts(),
+            &results,
+            vec![(RUN_FILE.into(), b"{}".into())],
+        );
+    }
+
     /// The rolling entry the push of `run` writes from what is saved now, its checkout's base
     /// branch holding `commits`.
     pub fn roll(
