@@ -326,7 +326,12 @@ impl Host {
     /// it can.
     fn setup(&self, repository: &str, what: &str, mut asked: Value) {
         asked["repository"] = json!(repository);
-        let body = asked.to_string();
+        let (status, answer) = self.ask_setup(what, &asked.to_string());
+        assert_eq!(status, 200, "setup {what}: {answer}");
+    }
+
+    /// The status and whole answer the stand-in gives `body` sent to its setup `what`.
+    pub fn ask_setup(&self, what: &str, body: &str) -> (u16, String) {
         let address = self.url.strip_prefix("http://").unwrap();
         let mut stream = TcpStream::connect(address).unwrap();
         write!(
@@ -337,8 +342,8 @@ impl Host {
         .unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
-        let status = answer.split(' ').nth(1);
-        assert_eq!(status, Some("200"), "setup {what}: {answer}");
+        let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, answer)
     }
 
     /// List `size` artifacts of `owner/repo` a page, whatever a request asks for.

@@ -35,6 +35,41 @@ WIRE = Path(__file__).resolve().parents[3] / 'onebudgetspec-plugin-onevcs/tests/
 API = 'https://api.github.com'
 
 
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def text(value):
+    return type(value) is str and value != ''
+
+
+# What each `POST /setup/WHAT` body holds beside its `repository`: every field, and its check.
+SETUPS = {
+    'pages': {'size': positive},
+    'delete': {'artifact': positive},
+    'expire': {'artifact': positive},
+    'lose': {'artifact': positive},
+    'damage': {'artifact': positive,
+               'bytes': lambda value: type(value) is str and re.fullmatch(r'([0-9a-f]{2})*', value)},
+    'outage': {'name': text, 'status': lambda value: type(value) is int and 400 <= value <= 599},
+    'recover': {},
+}
+
+
+def setup_request(what, body, repositories):
+    """The fields `body` asks setup `what` for; a ValueError says what is wrong with it."""
+    asked = json.loads(body)
+    if type(asked) is not dict:
+        raise ValueError('the body must be an object')
+    checks = {'repository': lambda value: type(value) is str and value in repositories, **SETUPS[what]}
+    if asked.keys() != checks.keys():
+        raise ValueError('the body must hold exactly ' + ', '.join(checks))
+    for field, valid in checks.items():
+        if not valid(asked[field]):
+            raise ValueError('%s cannot be %s' % (field, json.dumps(asked[field])))
+    return asked
+
+
 def serve(root):
     class Host(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -56,7 +91,7 @@ def serve(root):
             self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
             if self.command == 'POST' and self.path.startswith('/setup/'):
-                return self.arrange(root, self.path.removeprefix('/setup/'), json.loads(body))
+                return self.arrange(root, self.path.removeprefix('/setup/'), body)
             payload = json.loads(body) if body else {}
             state = json.loads((root / 'state.json').read_text())
             objects = re.fullmatch(r'/objects/(\d+)', self.path)
@@ -72,15 +107,22 @@ def serve(root):
                 with (root / 'requests.jsonl').open('a') as log:
                     log.write(json.dumps(entry) + '\n')
 
-        def arrange(self, root, what, asked):
+        def arrange(self, root, what, body):
             """What befalls a repository on GitHub's side, for a journey to arrange:
 
             `pages` lists `size` artifacts a page; `delete` drops an artifact from its listing
             and its download; `expire` lists it as expired and drops its download; `lose` fails
             its download alone; `damage` serves `bytes` (hex) for it; `outage` answers `status`
-            to the listing of `name`; `recover` ends every loss, damage and outage.
+            to the listing of `name`; `recover` ends every loss, damage and outage. A body
+            `SETUPS` does not describe is answered 400 and arranges nothing.
             """
+            if what not in SETUPS:
+                return self.fail(404, 'no setup ' + what)
             state = json.loads((root / 'state.json').read_text())
+            try:
+                asked = setup_request(what, body, {'owner/repo', *state.get('repos', {})})
+            except ValueError as error:
+                return self.fail(400, 'setup %s: %s' % (what, error))
             own = state.get('repos', {}).get(asked['repository'])
             held = state if own is None else own
             listings = list(state.get('named', {}).values()) if own is None else [own['artifacts']]
@@ -101,13 +143,11 @@ def serve(root):
                 (root / 'archives' / ('%d.damaged' % number)).write_bytes(bytes.fromhex(asked['bytes']))
             elif what == 'outage':
                 held.setdefault('named_status', {})[asked['name']] = asked['status']
-            elif what == 'recover':
+            else:
                 held.pop('lost', None)
                 held.pop('named_status', None)
                 for damaged in (root / 'archives').glob('*.damaged'):
                     damaged.unlink()
-            else:
-                return self.fail(404, 'no setup ' + what)
             (root / 'state.json').write_text(json.dumps(state))
             self.reply(200, b'{}')
 

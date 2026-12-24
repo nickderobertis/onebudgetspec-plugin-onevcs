@@ -3148,3 +3148,75 @@ fn rolling_entries_that_cannot_be_used_leave_0_4_0s_read_or_no_history() {
     let reason = read.reason_for("skipped", line.sha(3));
     assert!(reason.contains("it is not a compact history"), "{reason}");
 }
+
+/// A setup whose body the stand-in does not understand is refused by name and arranges
+/// nothing, so no journey passes over a condition it never made.
+#[test]
+fn a_malformed_setup_is_refused_and_leaves_the_host_as_it_was() {
+    let mut line = Line::new(4);
+    let newest = line.pushed(2);
+    let rolling = &line.twin.rolling;
+    let before = rolling.state();
+    let asked = |mut fields: Value| {
+        fields["repository"] = json!(REPOSITORY);
+        fields.to_string()
+    };
+
+    for (what, body, why) in [
+        ("recover", "{".to_owned(), "Expecting property name"),
+        ("recover", "[]".to_owned(), "the body must be an object"),
+        ("recover", "{}".to_owned(), "exactly repository"),
+        (
+            "recover",
+            json!({"repository": "owner/unknown"}).to_string(),
+            "repository cannot be",
+        ),
+        (
+            "recover",
+            json!({"repository": [REPOSITORY]}).to_string(),
+            "repository cannot be",
+        ),
+        ("pages", asked(json!({"size": "2"})), "size cannot be"),
+        ("pages", asked(json!({"size": 0})), "size cannot be"),
+        ("lose", asked(json!({})), "exactly repository, artifact"),
+        (
+            "lose",
+            asked(json!({"artifact": newest, "name": ROLLING_ARTIFACT})),
+            "exactly repository, artifact",
+        ),
+        (
+            "delete",
+            asked(json!({"artifact": true})),
+            "artifact cannot be",
+        ),
+        (
+            "expire",
+            asked(json!({"artifact": null})),
+            "artifact cannot be",
+        ),
+        (
+            "damage",
+            asked(json!({"artifact": newest, "bytes": "0"})),
+            "bytes cannot be",
+        ),
+        (
+            "outage",
+            asked(json!({"name": "", "status": 500})),
+            "name cannot be",
+        ),
+        (
+            "outage",
+            asked(json!({"name": ROLLING_ARTIFACT, "status": 200})),
+            "status cannot be",
+        ),
+    ] {
+        let (status, answer) = rolling.ask_setup(what, &body);
+        assert_eq!(status, 400, "{what} {body}: {answer}");
+        assert!(answer.contains(why), "{what} {body}: {answer}");
+    }
+    let (status, answer) = rolling.ask_setup("vanish", &asked(json!({})));
+    assert_eq!(status, 404, "{answer}");
+
+    assert_eq!(rolling.state(), before);
+    line.assert_served(1, newest, None);
+}
