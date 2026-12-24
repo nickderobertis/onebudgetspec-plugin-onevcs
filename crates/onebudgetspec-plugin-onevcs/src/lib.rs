@@ -6,9 +6,9 @@
 //!
 //! - [`reporter`], which answers a `PublishRequest` with a `DeliveryResult`, keeping one
 //!   standing comment per destination and key.
-//! - [`history`], which reads one saved history, the compact file or else the 20-commit
-//!   `RollingHistory`, from a base-branch run's artifact, proving its provenance with host
-//!   facts and the checkout's ancestry.
+//! - [`history`], which reads a base branch's saved history, the newest compact file with the
+//!   base pushes after it folded in or else the 20-commit `RollingHistory`, from its runs'
+//!   artifacts, proving their provenance with host facts and the checkout's ancestry.
 //! - [`provider`], the history provider: [`OnevcsProvider`] implements
 //!   `onebudgetspec_core::history::provider::Provider`, and the `onebudgetspec-provider`
 //!   binary speaks the same thing as the provider protocol.
@@ -18,7 +18,7 @@
 //!
 //! # Compatibility
 //!
-//! This crate requires `onebudgetspec-core` 0.3 and `onevcs` 0.77. Because its public API
+//! This crate requires `onebudgetspec-core` 0.4 and `onevcs` 0.77. Because its public API
 //! takes and returns both libraries' types, adopting them is a breaking change: a consumer
 //! moves to them together with this crate.
 

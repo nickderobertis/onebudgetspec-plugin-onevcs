@@ -23,11 +23,14 @@ path = "src/bin/provider.rs"
 # directory, so its commit's conventional type decides the release (feat!/fix! for a
 # breaking adoption). Shared requirements are kept in step by repo-checks.
 [dependencies]
-onebudgetspec-core = "0.3.3"
+onebudgetspec-core = "0.4.1"
 onevcs = "0.77.1"
 serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap.workspace = true
-serde_json.workspace = true
+# A saved run's figures are folded as they were written: serde_json's default float reading
+# can be one bit off, and the folded file is then not the one the push would have saved.
+# A dependency of onevcs turns this on today; it is stated so that nothing rests on that.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 tempfile.workspace = true
 zip.workspace = true

@@ -39,7 +39,7 @@ use serde_json::Value;
 pub const MAX_SAVED_BYTES: u64 = 64 * 1024 * 1024;
 /// The most pages of 100 artifacts one listing reads. A listing it cuts short says so
 /// (`complete: false`), and the next look asks again from the newest key held.
-const ENTRY_PAGES: u32 = 50;
+pub(crate) const ENTRY_PAGES: u32 = 50;
 /// The most pages of 100 commits one listing of a branch reads, as for [`ENTRY_PAGES`].
 const COMMIT_PAGES: u32 = 20;
 
@@ -221,7 +221,7 @@ fn time(timestamp: &Timestamp) -> Result<DateTime<Utc>, ProviderError> {
 
 /// An artifact as an entry, or `None` for one a fork's run uploaded or one whose run names
 /// no branch, which no history can place.
-fn entry_of(artifact: &NamedArtifact) -> Option<Result<ListedEntry, ProviderError>> {
+pub(crate) fn entry_of(artifact: &NamedArtifact) -> Option<Result<ListedEntry, ProviderError>> {
     if !artifact.same_repository {
         return None;
     }

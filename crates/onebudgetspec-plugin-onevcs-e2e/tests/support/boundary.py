@@ -153,12 +153,12 @@ def serve(root):
             if '/workflows/' in path:
                 return self.reply(200, json.dumps({'workflow_runs': state['runs']}).encode())
             if path == '/repos/owner/repo/actions/artifacts':
-                name = urllib.parse.parse_qs(self.path.partition('?')[2])['name'][0]
-                if 'named_status' in state:
-                    return self.fail(state['named_status'], 'artifact listing failed')
-                listed = state.get('named', {}).get(name, [])
-                return self.reply(200, json.dumps({'total_count': len(listed),
-                                                   'artifacts': listed}).encode())
+                query = urllib.parse.parse_qs(self.path.partition('?')[2])
+                name = query['name'][0]
+                if name in state.get('named_status', {}):
+                    return self.fail(state['named_status'][name], 'artifact listing failed')
+                return self.page('owner/repo', 'actions/artifacts', query,
+                                 self.named(state, name), state.get('page_size'))
             listed = re.fullmatch(r'/repos/owner/repo/actions/runs/(\d+)/artifacts', path)
             if listed and 'list_status' in state:
                 return self.fail(state['list_status'], 'artifact listing failed')
@@ -168,9 +168,26 @@ def serve(root):
                 artifacts = state['artifacts'].get(listed[1], [])
                 return self.reply(200, json.dumps({'artifacts': artifacts}).encode())
             archive = re.fullmatch(r'/repos/owner/repo/actions/artifacts/(\d+)/zip', path)
+            if archive and int(archive[1]) in state.get('gone', []):
+                return self.fail(410, 'Artifact has expired')
             if archive:
                 return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
             self.fail(404, 'Not Found')
+
+        def named(self, state, name):
+            """The repository-wide listing: what a journey saved by name, and every artifact
+            attached to a run, with that run's facts, newest id first as GitHub lists them."""
+            listed = list(state.get('named', {}).get(name, []))
+            for run in state['runs']:
+                for artifact in state['artifacts'].get(str(run['id']), []):
+                    if artifact['name'] == name:
+                        listed.append({**artifact, 'created_at': run['created_at'],
+                                       'expires_at': None, 'workflow_run': {
+                                           'id': run['id'], 'repository_id': 4242,
+                                           'head_repository_id': 4242,
+                                           'head_branch': run['head_branch'],
+                                           'head_sha': run['head_sha']}})
+            return sorted(listed, key=lambda artifact: -artifact['id'])
 
         def artifact_page(self, pages):
             found = re.search(r'[?&]page=(\d+)', self.path)

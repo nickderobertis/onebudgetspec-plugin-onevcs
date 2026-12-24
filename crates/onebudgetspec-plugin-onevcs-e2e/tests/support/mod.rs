@@ -21,6 +21,10 @@ pub const KEY: &str = "budget-report";
 pub const ROLLING_FILE: &str = "rolling-history.json";
 pub const PACK_FILE: &str = "budget-history.json";
 pub const HISTORY_ARTIFACT: &str = "budget-history";
+pub const RUN_FILE: &str = "budget-run.json";
+pub const UPDATE_FILE: &str = "history-update.json";
+/// The listing of base pushes' results the `history` verb asks once no rolling file is found.
+const RESULTS_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-results&";
 /// The one listing of the compact artifact the `history` verb asks before its rolling
 /// lookup, which its rolling bound does not count.
 const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
@@ -323,7 +327,8 @@ impl Host {
     }
 
     /// The `history` verb's rolling lookup: every request after its one listing of the
-    /// compact artifact, which, where the verb reached the host, came first and only once.
+    /// compact artifact, which, where the verb reached the host, came first and only once,
+    /// and before it lists the base pushes to fold.
     pub fn rolling_paths(&self) -> Vec<String> {
         let mut paths = self.paths();
         let compact = |path: &String| path.starts_with(COMPACT_LISTING_PATH);
@@ -335,6 +340,9 @@ impl Host {
             paths.remove(0);
         }
         paths
+            .into_iter()
+            .take_while(|path| !path.starts_with(RESULTS_LISTING_PATH))
+            .collect()
     }
 
     /// The body as GitHub holds it, marker included, for the comment on that index.
@@ -405,6 +413,17 @@ impl Host {
     }
 
     pub fn run_history(&self, checkout: &Path, base_sha: &str, path: &Path) -> HistoryAnswer {
+        self.fold_history(checkout, base_sha, path, &[])
+    }
+
+    /// [`Self::run_history`] with the fold flags given.
+    pub fn fold_history(
+        &self,
+        checkout: &Path,
+        base_sha: &str,
+        path: &Path,
+        flags: &[&str],
+    ) -> HistoryAnswer {
         let run = self
             .command(plugin())
             .current_dir(checkout)
@@ -412,6 +431,7 @@ impl Host {
             .args(["--base-sha", base_sha])
             .args(["--workflow", &WORKFLOW.to_string()])
             .args(["--artifact-name", ARTIFACT])
+            .args(flags)
             .arg("--output")
             .arg(path)
             .output()
@@ -423,13 +443,15 @@ impl Host {
                 String::from_utf8_lossy(&run.stderr)
             )
         });
+        let bytes = std::fs::read(path).ok();
         HistoryAnswer {
             code: run.status.code(),
             report,
             stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
-            history: std::fs::read(path)
-                .ok()
-                .map(|bytes| serde_json::from_slice(&bytes).unwrap()),
+            history: bytes
+                .as_ref()
+                .map(|bytes| serde_json::from_slice(bytes).unwrap()),
+            bytes,
         }
     }
 
@@ -490,6 +512,8 @@ pub struct HistoryAnswer {
     pub report: Value,
     pub stderr: String,
     pub history: Option<Value>,
+    /// The output file as it was written.
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl HistoryAnswer {
@@ -579,6 +603,20 @@ impl Repository {
         self.made.set(self.made.get() + 1);
         let message = format!("commit {}", self.made.get());
         self.git(&["commit", "--quiet", "--allow-empty", "-m", &message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// A commit dated in the year 10000, which git records and no RFC 3339 time can say.
+    pub fn undatable_commit(&self) -> String {
+        let output = Command::new("git")
+            .current_dir(self.path())
+            .env("GIT_COMMITTER_DATE", "@253402300800 +0000")
+            .args(["-c", "user.name=fixture"])
+            .args(["-c", "user.email=fixture@example.test"])
+            .args(["commit", "--quiet", "--allow-empty", "-m", "undatable"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
         self.git(&["rev-parse", "HEAD"])
     }
 
