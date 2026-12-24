@@ -38,8 +38,8 @@ enum Command {
     /// commit the base head reaches is read first, folded onto the checkpoint it names. Where
     /// it does not account for every base push, the newest checkpoint is read, from one of
     /// those or a --history-artifact-name artifact, and the --artifact-name results of the
-    /// base pushes after it are folded in; where there is none, the newest rolling file; where there is neither, every saved base push
-    /// is folded. Exit 0: PATH holds a history-pack or a RollingHistory, or, with status
+    /// base pushes after it are folded in; where there is none, the newest rolling file; where
+    /// there is neither, every saved base push is folded. Exit 0: PATH holds a history-pack or a RollingHistory, or, with status
     /// "empty", does not exist because no history does yet. Exit 1: the history is
     /// unavailable, and PATH does not exist. Either way, standard output is a JSON report of
     /// the checkpoint, what was folded, every refused or lost run with its reason, and the

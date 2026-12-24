@@ -74,7 +74,7 @@ pub fn provider() -> PathBuf {
     })
 }
 
-/// The plugin whose read of an [`twin::Twin`]'s earlier host is the reference: the installed
+/// The plugin whose read of a [`twin::Twin`]'s earlier host is the reference: the installed
 /// 0.4.0 where `PLUGIN_0_4_0_BIN` names it, else this build, whose read of a repository with no
 /// rolling entry every other history journey holds to that release's.
 pub fn reference_plugin() -> PathBuf {
