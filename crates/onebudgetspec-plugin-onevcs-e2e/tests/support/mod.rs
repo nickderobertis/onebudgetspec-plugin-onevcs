@@ -1,9 +1,14 @@
 //! Real installed executables and real git; only GitHub's HTTP boundary is doubled.
-//!
-//! Each journey binary compiles this module and uses its own part of it.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each journey binary compiles this whole module and uses its own part of it"
+)]
+pub mod recorded;
+pub mod twin;
+
 use std::{
-    io::Write,
+    io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -25,21 +30,53 @@ pub const RUN_FILE: &str = "budget-run.json";
 pub const UPDATE_FILE: &str = "history-update.json";
 /// The listing of base pushes' results the `history` verb asks once no rolling file is found.
 const RESULTS_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-results&";
-/// The one listing of the compact artifact the `history` verb asks before its rolling
-/// lookup, which its rolling bound does not count.
+/// The two listings the `history` verb asks before its rolling lookup, which its rolling bound
+/// does not count: the base pushes' rolling entries, first, and the compact artifact.
+const ENTRIES_LISTING_PATH: &str =
+    "/repos/owner/repo/actions/artifacts?name=budget-history-rolling&";
 const COMPACT_LISTING_PATH: &str = "/repos/owner/repo/actions/artifacts?name=budget-history&";
 
+/// The executable `variable` names, or `otherwise` where it is unset.
+fn executable(variable: &str, otherwise: impl FnOnce() -> PathBuf) -> PathBuf {
+    let Some(named) = std::env::var_os(variable) else {
+        return otherwise();
+    };
+    let path = PathBuf::from(named);
+    assert_executable(variable, &path);
+    path
+}
+
+fn assert_executable(variable: &str, path: &Path) {
+    assert!(
+        path.is_absolute() && is_executable(path),
+        "{variable} must lead to an executable file by an absolute path, not {}",
+        path.display()
+    );
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 pub fn plugin() -> PathBuf {
-    std::env::var_os("PLUGIN_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-plugin-onevcs"))
+    executable("PLUGIN_BIN", || {
+        workspace().join("target/debug/onebudgetspec-plugin-onevcs")
+    })
 }
 
 /// The built history provider, which the released core CLI finds on `PATH` by its name.
 pub fn provider() -> PathBuf {
-    std::env::var_os("PROVIDER_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace().join("target/debug/onebudgetspec-provider"))
+    executable("PROVIDER_BIN", || {
+        workspace().join("target/debug/onebudgetspec-provider")
+    })
 }
 
 /// One artifact of a stand-in repository as GitHub's repository-wide listing gives it: the
@@ -194,6 +231,18 @@ impl Host {
         }
     }
 
+    /// The provider at `provider` over this host through the real `gh`, as a command line whole
+    /// in itself.
+    pub fn provider_command(&self, provider: &Path) -> Vec<String> {
+        let mut program = vec!["env".to_owned(), "-i".to_owned()];
+        for (name, value) in self.through_gh(provider).get_envs() {
+            let value = value.unwrap_or_default().to_str().unwrap();
+            program.push(format!("{}={value}", name.to_str().unwrap()));
+        }
+        program.push(provider.to_str().unwrap().to_owned());
+        program
+    }
+
     fn program() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/boundary.py")
     }
@@ -279,6 +328,79 @@ impl Host {
         std::fs::write(path, bytes).unwrap();
     }
 
+    // llmlint: ignore-block[tests_mirror_real_usage] GitHub is a paid, rate-limited third-party service these journeys double, and what befalls a repository on its side (expiry, deletion, lost or damaged downloads, outages, pagination) no interface of the plugin can produce; only the stand-in's setup can arrange it, and each journey still drives the installed executable and asserts on what it answers.
+    /// Ask the stand-in to arrange `what` in `repository`; `boundary.py`'s `arrange` lists what
+    /// it can.
+    fn setup(&self, repository: &str, what: &str, mut asked: Value) {
+        asked["repository"] = json!(repository);
+        let (status, answer) = self.ask_setup(what, &asked.to_string());
+        assert_eq!(status, 200, "setup {what}: {answer}");
+    }
+
+    /// The status and whole answer the stand-in gives `body` sent to its setup `what`.
+    pub fn ask_setup(&self, what: &str, body: &str) -> (u16, String) {
+        let address = self.url.strip_prefix("http://").unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /setup/{what} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let status = answer
+            .strip_prefix("HTTP/1.")
+            .and_then(|line| line.split(' ').nth(1)?.parse().ok())
+            .unwrap_or_else(|| panic!("setup {what} was answered no HTTP status: {answer:?}"));
+        (status, answer)
+    }
+
+    /// List `size` artifacts of `owner/repo` a page, whatever a request asks for.
+    pub fn serve_pages_of(&self, size: usize) {
+        self.setup(REPOSITORY, "pages", json!({"size": size}));
+    }
+
+    /// Someone deletes the artifact.
+    pub fn delete_artifact(&self, id: u64) {
+        self.setup(REPOSITORY, "delete", json!({"artifact": id}));
+    }
+
+    /// The artifact's retention ends.
+    pub fn expire_artifact(&self, id: u64) {
+        self.setup(REPOSITORY, "expire", json!({"artifact": id}));
+    }
+
+    /// The artifact's download fails while its listing still offers it.
+    pub fn lose_artifact(&self, repository: &str, id: u64) {
+        self.setup(repository, "lose", json!({"artifact": id}));
+    }
+
+    /// The artifact's download gives `bytes`, not what was uploaded.
+    pub fn damage_artifact(&self, id: u64, bytes: &[u8]) {
+        let bytes: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.setup(
+            REPOSITORY,
+            "damage",
+            json!({"artifact": id, "bytes": bytes}),
+        );
+    }
+
+    /// Listing the artifacts called `name` answers `status`.
+    pub fn fail_listing(&self, name: &str, status: u16) {
+        self.setup(
+            REPOSITORY,
+            "outage",
+            json!({"name": name, "status": status}),
+        );
+    }
+
+    /// Every lost or damaged artifact and failing listing is as it was.
+    pub fn recover(&self) {
+        self.setup(REPOSITORY, "recover", json!({}));
+    }
+    // llmlint: ignore-end[tests_mirror_real_usage]
+
     /// A branch's commits as GitHub lists them, newest first.
     pub fn set_commits(&self, slug: &str, branch: &str, commits: Value) {
         self.update(|state| state["repos"][slug]["commits"][branch] = commits);
@@ -326,18 +448,21 @@ impl Host {
             .collect()
     }
 
-    /// The `history` verb's rolling lookup: every request after its one listing of the
-    /// compact artifact, which, where the verb reached the host, came first and only once,
-    /// and before it lists the base pushes to fold.
+    /// The `history` verb's rolling lookup, in a repository with no rolling entry: every
+    /// request after its one listing of those and its one of the compact artifact, which,
+    /// where the verb reached the host, came first and only once, and before it lists the
+    /// base pushes to fold.
     pub fn rolling_paths(&self) -> Vec<String> {
         let mut paths = self.paths();
-        let compact = |path: &String| path.starts_with(COMPACT_LISTING_PATH);
-        assert!(
-            paths.iter().skip(1).all(|path| !compact(path)),
-            "the compact listing is asked once, first: {paths:?}"
-        );
-        if paths.first().is_some_and(compact) {
-            paths.remove(0);
+        for listing in [ENTRIES_LISTING_PATH, COMPACT_LISTING_PATH] {
+            let asked = |path: &String| path.starts_with(listing);
+            assert!(
+                paths.iter().skip(1).all(|path| !asked(path)),
+                "{listing} is asked once, before the rolling lookup: {paths:?}"
+            );
+            if paths.first().is_some_and(asked) {
+                paths.remove(0);
+            }
         }
         paths
             .into_iter()
@@ -424,8 +549,20 @@ impl Host {
         path: &Path,
         flags: &[&str],
     ) -> HistoryAnswer {
+        self.history_of(&plugin(), checkout, base_sha, path, flags)
+    }
+
+    /// [`Self::fold_history`] by the plugin at `plugin`.
+    pub fn history_of(
+        &self,
+        plugin: &Path,
+        checkout: &Path,
+        base_sha: &str,
+        path: &Path,
+        flags: &[&str],
+    ) -> HistoryAnswer {
         let run = self
-            .command(plugin())
+            .command(plugin)
             .current_dir(checkout)
             .args(["history", "--repo", REPOSITORY, "--base-ref", BASE_REF])
             .args(["--base-sha", base_sha])
@@ -584,6 +721,14 @@ impl Repository {
     }
 
     pub fn git(&self, args: &[&str]) -> String {
+        self.git_dated(args, None)
+    }
+
+    /// `git args`, whose commit is dated `at` where that is given.
+    fn git_dated(&self, args: &[&str], at: Option<&str>) -> String {
+        let dates = at
+            .into_iter()
+            .flat_map(|at| [("GIT_AUTHOR_DATE", at), ("GIT_COMMITTER_DATE", at)]);
         let output = Command::new("git")
             .current_dir(self.path())
             .args([
@@ -593,6 +738,10 @@ impl Repository {
                 "user.email=fixture@example.test",
             ])
             .args(args)
+            .envs(dates)
+            // A developer's own settings, signing among them, would change what is committed.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -600,9 +749,20 @@ impl Repository {
     }
 
     pub fn commit(&self) -> String {
+        self.commit_dated(None)
+    }
+
+    /// A commit with the same SHA wherever and whenever the journey runs, for a recorded
+    /// answer to name.
+    pub fn reproducible_commit(&self) -> String {
+        let at = run_time(u64::from(self.made.get()) * 60);
+        self.commit_dated(Some(&at))
+    }
+
+    fn commit_dated(&self, at: Option<&str>) -> String {
         self.made.set(self.made.get() + 1);
         let message = format!("commit {}", self.made.get());
-        self.git(&["commit", "--quiet", "--allow-empty", "-m", &message]);
+        self.git_dated(&["commit", "--quiet", "--allow-empty", "-m", &message], at);
         self.git(&["rev-parse", "HEAD"])
     }
 

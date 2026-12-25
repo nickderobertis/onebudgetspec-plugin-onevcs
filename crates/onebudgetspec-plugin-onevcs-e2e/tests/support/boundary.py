@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# llmlint: ignore-block[e2e_not_mocked] GitHub is a paid, rate-limited third-party service whose host-side conditions (expiry, outages, pagination) only a stand-in can arrange; this file doubles its HTTP boundary alone, and the executables, git, `gh`, files and sockets are real.
 """The external GitHub HTTP boundary, and the `gh` executable that forwards to it.
 
 `serve ROOT` answers from ROOT/state.json and logs requests to ROOT/requests.jsonl. It is
@@ -16,6 +17,7 @@ naming it in `If-None-Match` is answered 304, which GitHub does not charge for; 
 bytes are served from `/objects/`, a redirect GitHub does not charge for and this log does
 not record.
 """
+# llmlint: ignore-end[e2e_not_mocked]
 import hashlib
 import http.server
 import json
@@ -32,6 +34,46 @@ WIRE = Path(__file__).resolve().parents[3] / 'onebudgetspec-plugin-onevcs/tests/
 API = 'https://api.github.com'
 
 
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def text(value):
+    return type(value) is str and value != ''
+
+
+# llmlint: ignore-block[tests_mirror_real_usage] GitHub is a paid, rate-limited third-party service these journeys double, and what befalls a repository on its side (expiry, deletion, lost or damaged downloads, outages, pagination) no interface of the plugin can produce; only the stand-in's setup can arrange it, and each journey still drives the installed executable and asserts on what it answers.
+# A journey arranges what no upload does by `POST /setup/WHAT`, which neither `gh` sends nor
+# the log records: see `arrange`.
+#
+# What each `POST /setup/WHAT` body holds beside its `repository`: every field, and its check.
+SETUPS = {
+    'pages': {'size': positive},
+    'delete': {'artifact': positive},
+    'expire': {'artifact': positive},
+    'lose': {'artifact': positive},
+    'damage': {'artifact': positive,
+               'bytes': lambda value: type(value) is str and re.fullmatch(r'([0-9a-f]{2})*', value)},
+    'outage': {'name': text, 'status': lambda value: type(value) is int and 400 <= value <= 599},
+    'recover': {},
+}
+
+
+def setup_request(what, body, repositories):
+    """The fields `body` asks setup `what` for; a ValueError says what is wrong with it."""
+    asked = json.loads(body)
+    if type(asked) is not dict:
+        raise ValueError('the body must be an object')
+    checks = {'repository': lambda value: type(value) is str and value in repositories, **SETUPS[what]}
+    if asked.keys() != checks.keys():
+        raise ValueError('the body must hold exactly ' + ', '.join(checks))
+    for field, valid in checks.items():
+        if not valid(asked[field]):
+            raise ValueError('%s cannot be %s' % (field, json.dumps(asked[field])))
+    return asked
+# llmlint: ignore-end[tests_mirror_real_usage]
+
+
 def serve(root):
     class Host(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -40,7 +82,7 @@ def serve(root):
         do_GET = do_POST = do_PATCH = lambda self: self.answer()
 
         def reply(self, status, body, headers=()):
-            self.status = status
+            self.record(status)
             self.send_response(status)
             for name, value in headers:
                 self.send_header(name, value)
@@ -48,22 +90,83 @@ def serve(root):
             self.end_headers()
             self.wfile.write(body)
 
+        def record(self, status):
+            """Log a routed request once, before its answer: a client that has the answer may
+            have the log read at once."""
+            if self.recorded:
+                return
+            self.recorded = True
+            entry = {'method': self.command, 'path': self.path, 'status': status}
+            with (root / 'requests.jsonl').open('a') as log:
+                log.write(json.dumps(entry) + '\n')
+
         def answer(self):
+            self.recorded = True
             # The real `gh` asks through this listener as a proxy: an absolute URL.
             self.path = re.sub(r'^https?://[^/]+', '', self.path)
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            # llmlint: ignore-block[tests_mirror_real_usage] Setup arranges what only GitHub's own side can do to the doubled third-party host; see `SETUPS`.
+            if self.command == 'POST' and self.path.startswith('/setup/'):
+                return self.arrange(root, self.path.removeprefix('/setup/'), body)
+            # llmlint: ignore-end[tests_mirror_real_usage]
             payload = json.loads(body) if body else {}
             state = json.loads((root / 'state.json').read_text())
             objects = re.fullmatch(r'/objects/(\d+)', self.path)
             if objects:
-                return self.reply(200, (root / 'archives' / (objects[1] + '.zip')).read_bytes())
-            self.status = None
+                damaged = root / 'archives' / (objects[1] + '.damaged')
+                kept = root / 'archives' / (objects[1] + '.zip')
+                return self.reply(200, (damaged if damaged.exists() else kept).read_bytes())
+            self.recorded = False
             try:
                 self.route(root, state, payload)
             finally:
-                entry = {'method': self.command, 'path': self.path, 'status': self.status}
-                with (root / 'requests.jsonl').open('a') as log:
-                    log.write(json.dumps(entry) + '\n')
+                self.record(None)
+
+        # llmlint: ignore-block[tests_mirror_real_usage] Setup arranges what only GitHub's own side can do to the doubled third-party host; see `SETUPS`.
+        def arrange(self, root, what, body):
+            """What befalls a repository on GitHub's side, for a journey to arrange:
+
+            `pages` lists `size` artifacts a page; `delete` drops an artifact from its listing
+            and its download; `expire` lists it as expired and drops its download; `lose` fails
+            its download alone; `damage` serves `bytes` (hex) for it; `outage` answers `status`
+            to the listing of `name`; `recover` ends every loss, damage and outage. A body
+            `SETUPS` does not describe is answered 400 and arranges nothing.
+            """
+            if what not in SETUPS:
+                return self.fail(404, 'no setup ' + what)
+            state = json.loads((root / 'state.json').read_text())
+            try:
+                asked = setup_request(what, body, {'owner/repo', *state.get('repos', {})})
+            except ValueError as error:
+                return self.fail(400, 'setup %s: %s' % (what, error))
+            own = state.get('repos', {}).get(asked['repository'])
+            held = state if own is None else own
+            listings = list(state.get('named', {}).values()) if own is None else [own['artifacts']]
+            number = asked.get('artifact')
+            if what == 'pages':
+                held['page_size'] = asked['size']
+            elif what == 'delete':
+                for listed in listings:
+                    listed[:] = [entry for entry in listed if entry['id'] != number]
+                held.setdefault('gone', []).append(number)
+            elif what == 'expire':
+                for entry in (entry for listed in listings for entry in listed):
+                    entry['expired'] = entry['expired'] or entry['id'] == number
+                held.setdefault('gone', []).append(number)
+            elif what == 'lose':
+                held.setdefault('lost', []).append(number)
+            elif what == 'damage':
+                (root / 'archives' / ('%d.damaged' % number)).write_bytes(bytes.fromhex(asked['bytes']))
+            elif what == 'outage':
+                held.setdefault('named_status', {})[asked['name']] = asked['status']
+            else:
+                held.pop('lost', None)
+                held.pop('named_status', None)
+                for damaged in (root / 'archives').glob('*.damaged'):
+                    damaged.unlink()
+            (root / 'state.json').write_text(json.dumps(state))
+            self.reply(200, b'{}')
+        # llmlint: ignore-end[tests_mirror_real_usage]
 
         def route(self, root, state, payload):
             if self.headers.get('Authorization', '') in ('', 'Bearer ', 'token '):
@@ -123,7 +226,7 @@ def serve(root):
                     commits = [c for c in commits if c['commit']['committer']['date'] >= since]
                 return self.page(slug, rest, query, commits, repo.get('page_size'))
             archive = re.fullmatch(r'actions/artifacts/(\d+)/zip', rest)
-            if archive and int(archive[1]) in repo.get('gone', []):
+            if archive and int(archive[1]) in repo.get('gone', []) + repo.get('lost', []):
                 return self.fail(410, 'Artifact has expired')
             if archive:
                 return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
@@ -168,7 +271,7 @@ def serve(root):
                 artifacts = state['artifacts'].get(listed[1], [])
                 return self.reply(200, json.dumps({'artifacts': artifacts}).encode())
             archive = re.fullmatch(r'/repos/owner/repo/actions/artifacts/(\d+)/zip', path)
-            if archive and int(archive[1]) in state.get('gone', []):
+            if archive and int(archive[1]) in state.get('gone', []) + state.get('lost', []):
                 return self.fail(410, 'Artifact has expired')
             if archive:
                 return self.reply(302, b'', [('Location', '/objects/' + archive[1])])
@@ -202,10 +305,12 @@ def serve(root):
                                 % (base, number + 1)))
             self.reply(200, json.dumps({'artifacts': page}).encode(), headers)
 
+    # llmlint: ignore-block[e2e_not_mocked] GitHub is a paid, rate-limited third-party service whose host-side conditions (expiry, outages, pagination) only a stand-in can arrange; this real loopback server is that stand-in.
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Host)
     (root / 'port.ready').write_text(str(server.server_port) + '\n')
     (root / 'port.ready').replace(root / 'port')
     server.serve_forever()
+    # llmlint: ignore-end[e2e_not_mocked]
 
 
 def gh(args):

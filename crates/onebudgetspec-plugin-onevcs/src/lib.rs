@@ -6,8 +6,8 @@
 //!
 //! - [`reporter`], which answers a `PublishRequest` with a `DeliveryResult`, keeping one
 //!   standing comment per destination and key.
-//! - [`history`], which reads a base branch's saved history, the newest compact file with the
-//!   base pushes after it folded in or else the 20-commit `RollingHistory`, from its runs'
+//! - [`history`], which reads a base branch's saved history, the newest checkpoint with the base
+//!   pushes after it folded in or else the 20-commit `RollingHistory`, from its runs'
 //!   artifacts, proving their provenance with host facts and the checkout's ancestry.
 //! - [`provider`], the history provider: [`OnevcsProvider`] implements
 //!   `onebudgetspec_core::history::provider::Provider`, and the `onebudgetspec-provider`

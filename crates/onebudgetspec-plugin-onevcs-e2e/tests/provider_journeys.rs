@@ -6,10 +6,22 @@
 #![cfg(unix)]
 mod support;
 
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
 use chrono::{DateTime, Utc};
-use onebudgetspec_core::history::{Commit, HistoryPack, pack_append};
+use onebudgetspec_core::config::Sources;
+use onebudgetspec_core::history::cache::{HostCache, Program};
+use onebudgetspec_core::history::provider::ProgramProvider;
+use onebudgetspec_core::history::{
+    self, BudgetQuery, Commit, ExportQuery, HistoryPack, HistorySetup, ListQuery, ROLLING_ARTIFACT,
+    Reader, ShiftsQuery, Store, TreeQuery, Unit, pack_append,
+};
 use onebudgetspec_core::measured::MeasuredRun;
 use serde_json::{Value, json};
+use support::recorded::RecordedProvider;
+use support::twin::{Twin, results_id, rolling_id};
 use support::{
     HISTORY_ARTIFACT, Host, PACK_FILE, ROLLING_FILE, Repository, Saved, archive, assert_conforms,
     budget_run, core_cli, recorded, rolling, run_time,
@@ -1072,4 +1084,327 @@ fn the_protocol_answers_each_request_or_names_why_it_cannot() {
         asked_before,
         "a checkout asks the host nothing"
     );
+}
+
+#[test]
+fn entries_reads_no_more_pages_than_the_newest_it_is_asked_for_and_says_what_it_left() {
+    let host = Host::new(&"0".repeat(40));
+    let base = Base::new("acme/newest", 6, 1, 99);
+    host.add_repository(base.slug, 106);
+    for id in 1..=205 {
+        let saved = base.saved(0, id, RESULTS_ARTIFACT);
+        host.save(base.slug, &saved, b"never downloaded");
+    }
+    let entries = |newest: Option<u32>| {
+        host.clear_requests();
+        let mut request = json!({"op": "entries", "repository": base.slug,
+                                 "artifact": RESULTS_ARTIFACT});
+        if let Some(newest) = newest {
+            request["newest"] = json!(newest);
+        }
+        let (code, answer, stderr) = provide(&host, &request);
+        assert_eq!(code, Some(0), "{stderr}");
+        let keys: Vec<u64> = answer["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["key"].as_str().unwrap().parse().unwrap())
+            .collect();
+        let pages = host.paths().len();
+        assert_eq!(answer["cost"], json!({"requests": pages, "charged": pages}));
+        (keys, answer["complete"].as_bool().unwrap(), host.paths())
+    };
+    let first = listing(base.slug, RESULTS_ARTIFACT);
+    let newest = |count: u64| (206 - count..=205).rev().collect::<Vec<_>>();
+
+    assert_eq!(
+        entries(Some(100)),
+        (newest(100), false, vec![first.clone()])
+    );
+    assert_eq!(entries(Some(5)), (newest(5), false, vec![first.clone()]));
+    let (keys, complete, pages) = entries(Some(101));
+    assert_eq!((keys, complete, pages.len()), (newest(101), false, 2));
+    // The host's whole listing is read, and an entry of it left out.
+    let (keys, complete, pages) = entries(Some(204));
+    assert_eq!((keys, complete, pages.len()), (newest(204), false, 3));
+    // As many as there are, and more: every one, so the answer is whole.
+    for count in [None, Some(205), Some(1000)] {
+        let (keys, complete, pages) = entries(count);
+        assert_eq!((keys, complete, pages.len()), (newest(205), true, 3));
+        assert_eq!(pages[0], first);
+    }
+    let none = json!({"op": "entries", "repository": base.slug, "artifact": RESULTS_ARTIFACT,
+                      "newest": 0});
+    assert!(refusal(&host, &none).contains("not a provider protocol request"));
+}
+
+/// Core's store over the provider `program`, keeping what it reads in `cache`.
+fn store(program: Program, cache: &Path) -> Store {
+    Store::new(ProgramProvider::new(program), HostCache::new(cache))
+}
+
+/// The built provider over `host`, as the explorer runs it.
+fn built(host: &Host) -> Program {
+    Program::new(host.provider_command(&support::provider())).unwrap()
+}
+
+/// Every history document of `slug` in `store` after a look at the host, less the times it was
+/// looked at, and the requests that took.
+fn answers(host: &Host, store: &Store, slug: &str) -> (Vec<String>, Vec<String>) {
+    host.clear_requests();
+    let unit = Unit::new(slug);
+    history::refresh(store, std::slice::from_ref(&unit)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut sources = Sources::new(directory.path());
+    let settings = directory.path().to_str().unwrap().to_owned();
+    sources.environment = vec![("XDG_CONFIG_HOME".into(), settings)];
+    let mut setup = HistorySetup::default();
+    setup.repositories = vec![unit];
+    let reader = Reader::new(store, &sources, &setup);
+
+    let (since, until) = (
+        Some(time("2026-10-01T00:00:00Z")),
+        Some(time("2026-12-01T00:00:00Z")),
+    );
+    let mut list = ListQuery::new();
+    (list.since, list.until) = (since, until);
+    let mut tree = TreeQuery::new(slug);
+    (tree.since, tree.until) = (since, until);
+    let mut budget = BudgetQuery::new(slug, "budget-000");
+    (budget.since, budget.until) = (since, until);
+    let mut shifts = ShiftsQuery::new();
+    (shifts.since, shifts.until) = (since, until);
+    let out = directory.path().join("export");
+    history::export(&reader, &ExportQuery::new(&out)).unwrap();
+    let mut answers = vec![
+        untimed(json!(history::list(&reader, &list).unwrap())),
+        untimed(json!(history::tree(&reader, &tree).unwrap())),
+        untimed(json!(history::budget(&reader, &budget).unwrap())),
+        untimed(json!(history::shifts(&reader, &shifts).unwrap())),
+    ];
+    let mut exported: Vec<_> = [out.clone(), out.join("budgets")]
+        .iter()
+        .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect();
+    exported.sort();
+    assert!(!exported.is_empty());
+    for path in exported {
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        answers.push(untimed(document));
+    }
+    let requests = host
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r["status"], r["path"].as_str().unwrap()))
+        .collect();
+    (answers, requests)
+}
+
+fn untimed(mut value: Value) -> String {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for name in ["observed_at", "refreshed_at", "window"] {
+                    fields.remove(name);
+                }
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value.to_string()
+}
+
+/// The recorded provider refuses, by name, a request that is not the protocol's and a file
+/// that holds no recorded answers, so no journey compares this build with a misread one.
+#[test]
+fn the_recorded_provider_refuses_a_malformed_request_or_recording() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/recorded_provider.py");
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("answers.json");
+    let ask = |held: &str, request: &str| {
+        std::fs::write(&file, held).unwrap();
+        let mut child = Command::new("python3")
+            .arg(&script)
+            .args([file.to_str().unwrap(), "push 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(request.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let entries = r#"{"op": "entries", "repository": "acme/rolling", "artifact": "a"}"#;
+    let key = r#"push 1 {"artifact": "a", "op": "entries", "repository": "acme/rolling"}"#;
+    let answer = json!({"code": 0, "stdout": "{}", "stderr": "", "files": {}});
+    let good = json!({ key: answer }).to_string();
+    assert_eq!(
+        ask(&good, entries),
+        (Some(0), "{}".to_owned(), String::new())
+    );
+
+    for (request, why) in [
+        ("{", "Expecting property name"),
+        ("[]", "it must be an object"),
+        ("{}", "op cannot be null"),
+        (r#"{"op": "vanish"}"#, "op cannot be \"vanish\""),
+        (
+            r#"{"op": "entries", "repository": "acme/rolling"}"#,
+            "entries needs artifact",
+        ),
+        (
+            r#"{"op": "entries", "repository": 7, "artifact": "a"}"#,
+            "repository cannot be 7",
+        ),
+        (
+            r#"{"op": "entries", "repository": "r", "artifact": "a", "newest": 0}"#,
+            "newest cannot be 0",
+        ),
+        (
+            r#"{"op": "entries", "repository": "r", "artifact": "a", "key": "1"}"#,
+            "entries holds no key",
+        ),
+    ] {
+        let (code, stdout, stderr) = ask(&good, request);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{request}");
+        let refusal = "not a provider protocol request: ";
+        assert!(
+            stderr.starts_with(refusal) && stderr.contains(why),
+            "{stderr}"
+        );
+    }
+
+    let with = |member: &str, value: Value| {
+        let mut answer = answer.clone();
+        answer[member] = value;
+        json!({ key: answer }).to_string()
+    };
+    for (held, why) in [
+        ("{".to_owned(), "Expecting property name"),
+        ("[]".to_owned(), "it must be an object"),
+        (
+            json!({ key: {"code": 0} }).to_string(),
+            "must hold exactly code",
+        ),
+        (with("code", json!("0")), "a member of another type"),
+        (
+            with("files", json!({"../escaped": ""})),
+            "a file that is no plain name",
+        ),
+        (
+            with("files", json!({"run.json": ""})),
+            "files it has nowhere to put",
+        ),
+        ("{}".to_owned(), "holds no answer to"),
+    ] {
+        let (code, stdout, stderr) = ask(&held, entries);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{held}");
+        assert!(
+            stderr.contains(why) && stderr.contains("just record-plugin-0-4-0"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_store_reads_a_rolling_repository_from_one_page_the_newest_entry_and_its_checkpoint() {
+    const SLUG: &str = "acme/rolling";
+    let base = Base::new(SLUG, 7, 123, 60);
+    let twin = Twin::new(20, |host, saved, bytes| host.save(SLUG, saved, bytes));
+    for host in twin.hosts() {
+        host.add_repository(SLUG, 107);
+        host.set_commits(SLUG, "main", base.listed());
+    }
+    let push = |at: usize| twin.push(&base.run(at), Vec::new(), &base.commits);
+    let list = |status: u16| format!("{status} {}", listing(SLUG, ROLLING_ARTIFACT));
+    let warm = tempfile::tempdir().unwrap();
+    let read = |cache: &Path| {
+        let store = store(built(&twin.rolling), cache);
+        answers(&twin.rolling, &store, SLUG)
+    };
+    // The same runs as an earlier release saved them, read through its provider once push `at`
+    // was the newest.
+    let recorded = RecordedProvider::new("rolling-repository");
+    let before = |at: usize| {
+        let cache = tempfile::tempdir().unwrap();
+        let store = store(
+            recorded.program(&twin.earlier, &format!("push {at}")),
+            cache.path(),
+        );
+        answers(&twin.earlier, &store, SLUG).0
+    };
+    for at in 0..118 {
+        push(at);
+    }
+
+    // Cold: a page holds the newest 100 of 118 entries.
+    let checkpoint = rolling_id(base.run_id(99));
+    let (answered, requests) = read(warm.path());
+    let newest = rolling_id(base.run_id(117));
+    assert_eq!(
+        requests,
+        [
+            list(200),
+            download(SLUG, newest),
+            download(SLUG, checkpoint)
+        ]
+    );
+    assert!(answered == before(117), "a cold read");
+    assert!(answered[0].contains("budget-000"), "{}", answered[0]);
+
+    // This build still reads what that release saved as it did.
+    let cache = tempfile::tempdir().unwrap();
+    let still = store(built(&twin.earlier), cache.path());
+    assert!(answers(&twin.earlier, &still, SLUG).0 == answered);
+
+    // Nothing new: that page alone, which the host does not charge for.
+    let (again, requests) = read(warm.path());
+    assert_eq!(requests, [list(304)]);
+    assert!(again == answered);
+
+    // Each new push, the second of them writing a checkpoint: that page and its own entry.
+    for at in 118..121 {
+        let newest = push(at);
+        let (answered, requests) = read(warm.path());
+        assert_eq!(requests, [list(200), download(SLUG, newest)], "push {at}");
+        assert!(answered == before(at), "a warm read of push {at}");
+        if at == 119 {
+            let cold = tempfile::tempdir().unwrap();
+            let (answered, requests) = read(cold.path());
+            assert_eq!(requests, [list(200), download(SLUG, newest)]);
+            assert!(
+                answered == before(at),
+                "a cold read of a push's own checkpoint"
+            );
+        }
+    }
+
+    // A newest entry that is gone is an error naming it, never an older history.
+    let newest = push(121);
+    twin.rolling.lose_artifact(SLUG, newest);
+    let cold = tempfile::tempdir().unwrap();
+    let store = store(built(&twin.rolling), cold.path());
+    let error = history::refresh(&store, &[Unit::new(SLUG)]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("could not download entry {newest}")),
+        "{error}"
+    );
+    assert!(!twin.rolling.paths().contains(&format!(
+        "/repos/{SLUG}/actions/artifacts/{}/zip",
+        results_id(base.run_id(121))
+    )));
 }
