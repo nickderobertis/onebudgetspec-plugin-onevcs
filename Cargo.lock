@@ -1272,9 +1272,9 @@ dependencies = [
 
 [[package]]
 name = "onevcs"
-version = "0.77.1"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b00bc32b05a577e9764b8a105f2201e78254b5afa3af7ac5e94a50473fca74f"
+checksum = "806f2fcbf559e2482716914ef7aae9573ac7e09915033315e86d117d0d9ecc0a"
 dependencies = [
  "clap",
  "dunce",
@@ -1309,9 +1309,9 @@ dependencies = [
 
 [[package]]
 name = "onevcs-usage"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e25b7abccb6fcc2b73c2b0db6ac3e70d84492680411a06678c79f9a7cad5297"
+checksum = "25e7ea448ff8205bdefe8e6ecf171c73cfccd3c30655ddd875593d7d1833e07f"
 dependencies = [
  "flate2",
  "serde",
@@ -1321,9 +1321,9 @@ dependencies = [
 
 [[package]]
 name = "onevcs-usage-report"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "822a0ed176465083e2ed6c6eb4c6226f0108cdb956907b1bbee4d836d8b169ff"
+checksum = "eb12c784f7a523920ff271c0ddf2e7dcc060c24dcd45538e741ef9b1aca4496a"
 dependencies = [
  "flate2",
  "onevcs-usage",

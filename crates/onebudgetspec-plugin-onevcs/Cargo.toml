@@ -24,7 +24,7 @@ path = "src/bin/provider.rs"
 # breaking adoption). Shared requirements are kept in step by repo-checks.
 [dependencies]
 onebudgetspec-core = "0.4.2"
-onevcs = "0.77.1"
+onevcs = ">=0.78.1, <0.81"
 serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap.workspace = true

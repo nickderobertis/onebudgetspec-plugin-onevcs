@@ -18,9 +18,11 @@
 //!
 //! # Compatibility
 //!
-//! This crate requires `onebudgetspec-core` 0.4 and `onevcs` 0.77. Because its public API
-//! takes and returns both libraries' types, adopting them is a breaking change: a consumer
-//! moves to them together with this crate.
+//! This crate requires `onebudgetspec-core` 0.4 and `onevcs` 0.78.1 through 0.80. Its public
+//! API takes and returns both libraries' types, so a consumer must link the same `onevcs` as
+//! this crate, and dropping a release from either range is a breaking change. Cargo picks the
+//! newest `onevcs` in the range for a new lockfile: a consumer that pins an older one there
+//! runs `cargo update -p onevcs@<newest> --precise <pinned>` once to link a single copy.
 
 pub mod history;
 pub mod provider;
