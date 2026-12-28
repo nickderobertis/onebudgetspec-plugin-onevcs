@@ -87,9 +87,16 @@ fn features_of(spec: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The lowest version that satisfies a plain requirement such as `4`, `^0.2.1` or `1.0`.
+/// The lowest version that satisfies a plain requirement such as `4`, `^0.2.1` or `1.0`,
+/// or a range with an inclusive lower bound such as `>=0.78.1, <0.81`.
 fn lowest_satisfying(requirement: &str) -> String {
-    let bare = requirement.trim_start_matches(['^', '=', '~', ' ']);
+    let lower = match requirement.split_once(',') {
+        Some((lower, upper)) if lower.trim().starts_with(">=") && upper.trim().starts_with('<') => {
+            lower.trim().trim_start_matches(">=")
+        }
+        _ => requirement,
+    };
+    let bare = lower.trim_start_matches(['^', '=', '~', ' ']);
     let mut parts: Vec<&str> = bare.split('.').collect();
     assert!(
         parts.len() <= 3 && parts.iter().all(|p| p.parse::<u64>().is_ok()),
